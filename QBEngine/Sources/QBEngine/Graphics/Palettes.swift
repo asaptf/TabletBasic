@@ -47,7 +47,8 @@ enum Palettes {
     /// SCREEN 12 and 13: 65536 * blue + 256 * green + red, each from 0 to 63.
     static func vgaColor(_ value: Int) -> QBColor {
         func component(_ shift: Int) -> UInt8 {
-            UInt8(min((value >> shift) & 0xFF, 63) * 255 / 63)
+            let level: Int = min((value >> shift) & 0xFF, 63)
+            return UInt8(level * 255 / 63)
         }
         return QBColor(red: component(0), green: component(8), blue: component(16))
     }
@@ -55,7 +56,9 @@ enum Palettes {
     /// SCREEN 9: six bits, `rgbRGB`, where the capital bits are twice as bright.
     static func egaColor(_ value: Int) -> QBColor {
         func component(_ high: Int, _ low: Int) -> UInt8 {
-            UInt8(((value >> high) & 1) * 170 + ((value >> low) & 1) * 85)
+            let bright: Int = (value >> high) & 1
+            let dim: Int = (value >> low) & 1
+            return UInt8(bright * 170 + dim * 85)
         }
         return QBColor(red: component(2, 5), green: component(1, 4), blue: component(0, 3))
     }
