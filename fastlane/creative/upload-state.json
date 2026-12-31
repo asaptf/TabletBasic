@@ -1,6 +1,32 @@
 {
   "assets": {
     "header": {
+      "id": "12000019-48ae-805d-8126-16c6967ecdc3",
+      "filename": "tabletbasic-header-v2.mp4",
+      "sha256": "1714163b1a5ccd2ee6241ec3b7f389488d501dea117a2eefd1bc47dea3d14b29",
+      "placement_type": "PRODUCT_PAGE_HEADER_ASSET",
+      "uploaded": true,
+      "state": "WAITING_FOR_REVIEW",
+      "spec_id": "8aeaae00-2a17-4781-bfc0-44ca02e26ccb",
+      "placement_id": "e2000019-48ae-805d-8f34-8f800b7f0d3a",
+      "placement_state": "ACTIVE"
+    },
+    "search_results": {
+      "id": "0c400019-48ae-805d-812b-25c2a2c70f2b",
+      "filename": "tabletbasic-search-results-v2.mp4",
+      "sha256": "fe2ed869425055c7d48688045ed99fcb30a7c45d3c26b68aada434c513d1075a",
+      "placement_type": "APP_STORE_SEARCH_RESULTS_ASSET",
+      "uploaded": true,
+      "state": "WAITING_FOR_REVIEW",
+      "spec_id": "a28b6440-2fe2-58f0-9da3-354cb54cab57",
+      "placement_id": "32800019-48ae-805d-8f35-b8369afdf9ae",
+      "placement_state": "ACTIVE"
+    }
+  },
+  "app_id": "6787096669",
+  "library_id": "6787096669",
+  "replaced": [
+    {
       "id": "ad800019-48ae-805d-8036-3172cb32c229",
       "filename": "tabletbasic-header-v1.png",
       "sha256": "ae5f75c0ba799666e838272e15b3bfddbf4a9fc762d4296439ffc6d06f8cd2cd",
@@ -10,7 +36,7 @@
       "spec_id": "1eb43b80-e0b7-4d96-bd32-47a42a8c5fed",
       "review_item_id": "NGI3YzYxOGMtODI3Mi00Njk0LWI4ZjMtODk0ZDA3MjcyNGI2fDE1fGFkODAwMDE5LTQ4YWUtODA1ZC04MDM2LTMxNzJjYjMyYzIyOQ"
     },
-    "search_results": {
+    {
       "id": "a1000019-48ae-805d-8033-e4d54171f5af",
       "filename": "tabletbasic-search-results-v1.png",
       "sha256": "f25cab5562218b039fed6eedfb2197295084e941020c906f91ca2675449aa148",
@@ -20,10 +46,5 @@
       "spec_id": "d2ffa3b7-6c55-5cdf-8512-229d92791333",
       "review_item_id": "NGI3YzYxOGMtODI3Mi00Njk0LWI4ZjMtODk0ZDA3MjcyNGI2fDE1fGExMDAwMDE5LTQ4YWUtODA1ZC04MDMzLWU0ZDU0MTcxZjVhZg"
     }
-  },
-  "app_id": "6787096669",
-  "library_id": "6787096669",
-  "placement_blocker": "Creating a placement is not permitted in AppStoreVersion's current state - Creating a placement is not permitted in AppStoreVersion's current state",
-  "review_submission_id": "4b7c618c-8272-4694-b8f3-894d072724b6",
-  "review_state": "WAITING_FOR_REVIEW"
+  ]
 }
