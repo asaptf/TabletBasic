@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Submit marketing artwork separately, without canceling the app version review.
-require 'spaceship'
+require_relative 'asc_login'
 require 'json'
 # Images and videos are separate resources in the API: appAssetLibraryImages, appAssetLibraryVideos.
 def media(asset)
@@ -14,7 +14,7 @@ end
 root = File.expand_path('../..', __dir__)
 path = File.join(root, 'fastlane/creative/upload-state.json')
 state = JSON.parse(File.read(path))
-Spaceship::ConnectAPI.login(ENV.fetch('FASTLANE_APPLE_ID'), nil, use_portal: false, tunes_team_id: ENV['FASTLANE_ITC_TEAM_ID'])
+asc_login
 c = Spaceship::ConnectAPI.client.tunes_request_client
 state['assets'].each do |key, asset|
   attrs = c.get("v1/#{resource(asset)}/#{asset['id']}").body.fetch('data').fetch('attributes')
