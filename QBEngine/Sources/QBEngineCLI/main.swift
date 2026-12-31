@@ -38,6 +38,7 @@ for (index, program) in SampleProgramLibrary.all.enumerated() {
     let interpreter = QBInterpreter()
     let output = ConsoleOutputHandler()
     interpreter.output = output
+    interpreter.executor.isSleepEnabled = false
     await interpreter.run(source)
 
     if let error = interpreter.lastError {

@@ -2,6 +2,7 @@ import Foundation
 
 enum GraphicsPrograms {
     static let all: [SampleProgram] = [
+        torus,
         SampleProgram(
             id: "51-graphics",
             filename: "SHAPES.BAS",

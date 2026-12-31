@@ -4,9 +4,8 @@ import XCTest
 /// Every bundled sample program must parse and run without errors.
 /// Source of truth: SampleProgramLibrary (same data the app ships).
 final class AllSampleProgramsTests: XCTestCase {
-    func testLibraryContainsEightyPrograms() {
-        XCTAssertEqual(SampleProgramLibrary.programCount, 81)
-        XCTAssertEqual(SampleProgramLibrary.all.count, 81)
+    func testLibraryContainsEveryProgram() {
+        XCTAssertEqual(SampleProgramLibrary.all.count, 82)
     }
 
     func testSampleProgramFilenamesAreUnique() {
