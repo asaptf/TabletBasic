@@ -10,7 +10,7 @@ final class IDEViewModel: ObservableObject {
     @Published var outputText: String = ""
     @Published var immediateInput: String = ""
     @Published var statusMessage: String = ""
-    @Published var screenRevision: Int = 0
+    @Published private(set) var picture: ScreenPicture?
     @Published var isRunning: Bool = false
     @Published var showWelcome: Bool = true
     @Published var showHelp: Bool = false
@@ -43,7 +43,29 @@ final class IDEViewModel: ObservableObject {
     @Published var isPaused: Bool = false
     @Published var debugEnabled: Bool = false
     @Published var stepMode: Bool = false
+    @Published var isOutputExpanded: Bool = false
+    @Published var isEditingSource: Bool = false
+    /// The running program reads INKEY$, so the output shows keys to tap.
+    @Published private(set) var readsKeys: Bool = false
+    @Published private(set) var pausedLine: Int?
 
+    // Learning
+    @Published private(set) var activeLesson: Lesson?
+    @Published private(set) var exerciseResult: ExerciseResult?
+    @Published private(set) var shownHints: Int = 0
+    @Published private(set) var isChecking: Bool = false
+    @Published private(set) var solvedIDs: Set<String> = []
+    @Published private(set) var openedIDs: Set<String> = []
+    /// The chapter the guide shows when it opens.
+    @Published var guideLessonID: String?
+
+    /// Unsaved programs that were replaced by another one, oldest first.
+    @Published private(set) var replacedPrograms: [SavedProgram] = []
+
+    let progress: LessonProgressStore
+    private let session: SessionStore?
+    private var autosaveTask: Task<Void, Never>?
+    private var drawnRevision: Int?
     private let interpreter = QBInterpreter()
     private var inputContinuation: CheckedContinuation<String, Never>?
     private let consoleOutput = ConsoleOutputHandler()
@@ -56,29 +78,49 @@ final class IDEViewModel: ObservableObject {
     private var redoStack: [String] = []
 
     var screen: ScreenBuffer { interpreter.screen }
+    /// Tests run animations without waiting for SLEEP.
+    var skipsPauses: Bool {
+        get { !interpreter.executor.isSleepEnabled }
+        set { interpreter.executor.isSleepEnabled = !newValue }
+    }
     var hasGraphicsOutput: Bool { screen.isGraphicsMode }
-    var isDocumentDirty: Bool { sourceCode != savedSnapshot }
+    /// Exercise answers are kept automatically, so they never count as unsaved.
+    var isDocumentDirty: Bool { activeLesson == nil && sourceCode != savedSnapshot }
     var documentTitle: String { isDocumentDirty ? "\(documentName)*" : documentName }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     var canJumpToError: Bool { lastErrorLine != nil }
+    var canRestoreProgram: Bool { !replacedPrograms.isEmpty }
+    /// The program carried over from the last launch, if any.
+    var continuesProgram: Bool { !sourceCode.isEmpty }
 
-    init() {
+    /// Without a `session` nothing is restored or saved between launches.
+    init(session: SessionStore? = nil, progress: LessonProgressStore = LessonProgressStore()) {
+        self.session = session
+        self.progress = progress
+        solvedIDs = progress.solvedIDs
+        openedIDs = progress.openedIDs
         interpreter.output = consoleOutput
         interpreter.input = self
 
-        if ProcessInfo.processInfo.arguments.contains("UI_TESTING"),
+        let isUITesting = ProcessInfo.processInfo.arguments.contains("UI_TESTING")
+        if isUITesting { skipsPauses = true }
+        if isUITesting,
            let filename = ProcessInfo.processInfo.environment["UI_TEST_SAMPLE"],
            let program = SampleProgramLibrary.all.first(where: { $0.filename == filename }) {
             showWelcome = false
             replaceSource(BasicSourceNormalizer.normalize(program.code), markSaved: true, clearHistory: true)
             documentName = program.filename
+        } else if let session {
+            replacedPrograms = session.replaced
+            if let saved = session.current { open(saved) }
         }
     }
 
     func dismissWelcome(openSurvivalGuide: Bool) {
         showWelcome = false
         if openSurvivalGuide {
+            guideLessonID = progress.nextLesson?.id
             showSurvivalGuide = true
         }
     }
@@ -93,9 +135,11 @@ final class IDEViewModel: ObservableObject {
         outputText = ""
         consoleOutput.clear()
         interpreter.screen.reset()
-        screenRevision += 1
+        refreshLiveOutput()
         lastErrorLine = nil
         statusMessage = ""
+        readsKeys = sourceCode.range(of: "INKEY$", options: .caseInsensitive) != nil
+        saveSession()
         interpreter.breakpoints = breakpoints
         interpreter.watches = watchList
         interpreter.debugEnabled = debugEnabled || stepMode || !breakpoints.isEmpty
@@ -104,19 +148,27 @@ final class IDEViewModel: ObservableObject {
         runTask = Task {
             let poll = Task { @MainActor in
                 while isRunning && !Task.isCancelled {
-                    isPaused = interpreter.isPaused
-                    outputText = consoleOutput.buffer
-                    screenRevision += 1
-                    if interpreter.isPaused {
-                        watchValues = interpreter.watchSnapshot()
-                        statusMessage = "Paused at line \(interpreter.currentSourceLine)"
+                    refreshLiveOutput()
+                    if isPaused != interpreter.isPaused { isPaused = interpreter.isPaused }
+                    if isPaused {
+                        let line = interpreter.currentSourceLine
+                        if pausedLine != line {
+                            pausedLine = line
+                            statusMessage = "Paused at line \(line)"
+                            editorCommand = .goToLine(line)
+                        }
+                        let values = interpreter.watchSnapshot()
+                        if watchValues != values { watchValues = values }
+                    } else if pausedLine != nil {
+                        pausedLine = nil
                     }
-                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    try? await Task.sleep(nanoseconds: 33_000_000)
                 }
             }
             await interpreter.run(preparedSource)
             poll.cancel()
             isPaused = false
+            pausedLine = nil
             watchValues = interpreter.watchSnapshot()
             finishRun()
             if interpreter.lastError == nil, statusMessage.isEmpty || statusMessage == "Stopped" {
@@ -150,7 +202,10 @@ final class IDEViewModel: ObservableObject {
     }
 
     func toggleBreakpointAtCursor() {
-        let line = cursorLine
+        toggleBreakpoint(at: cursorLine)
+    }
+
+    func toggleBreakpoint(at line: Int) {
         if breakpoints.contains(line) {
             breakpoints.remove(line)
             statusMessage = "Breakpoint cleared at \(line)"
@@ -194,6 +249,8 @@ final class IDEViewModel: ObservableObject {
         runTask = Task {
             await interpreter.runImmediate(BasicSourceNormalizer.normalize(command))
             finishRun()
+            // The line number belongs to the typed command, not to the program.
+            lastErrorLine = nil
         }
     }
 
@@ -209,17 +266,9 @@ final class IDEViewModel: ObservableObject {
     func newFile() {
         dismissModalSheets()
         presentEditor()
-        replaceSource("", markSaved: true, clearHistory: true)
-        documentName = "Untitled"
-        documentBookmark = nil
-        outputText = ""
-        consoleOutput.clear()
-        interpreter.screen.reset()
-        screenRevision += 1
+        openProgram(named: "Untitled", source: "")
         cursorLine = 1
         cursorColumn = 1
-        statusMessage = ""
-        lastErrorLine = nil
     }
 
     var exportDocument: BasicProgramDocument {
@@ -272,6 +321,9 @@ final class IDEViewModel: ObservableObject {
                 documentName = url.lastPathComponent
                 documentBookmark = try BasicProgramFileStore.makeBookmark(for: url)
                 savedSnapshot = sourceCode
+                saveDraftOfActiveExercise()
+                activeLesson = nil
+                saveSession()
                 statusMessage = "Saved \(url.lastPathComponent)"
             } catch {
                 statusMessage = error.localizedDescription
@@ -284,12 +336,14 @@ final class IDEViewModel: ObservableObject {
     func openExternalURL(_ url: URL) {
         do {
             let text = try BasicProgramFileStore.readText(from: url)
-            replaceSource(BasicSourceNormalizer.normalize(text), markSaved: true, clearHistory: true)
-            documentName = url.lastPathComponent
-            documentBookmark = try BasicProgramFileStore.makeBookmark(for: url)
-            showWelcome = false
-            showRunOutput = false
-            statusMessage = "Opened \(url.lastPathComponent)"
+            let bookmark = try BasicProgramFileStore.makeBookmark(for: url)
+            openProgram(
+                named: url.lastPathComponent,
+                source: BasicSourceNormalizer.normalize(text),
+                bookmark: bookmark
+            )
+            presentEditor()
+            if statusMessage.isEmpty { statusMessage = "Opened \(url.lastPathComponent)" }
         } catch {
             statusMessage = error.localizedDescription
         }
@@ -304,6 +358,7 @@ final class IDEViewModel: ObservableObject {
             let url = try BasicProgramFileStore.resolveURL(from: bookmark)
             try BasicProgramFileStore.writeText(preparedSource, to: url)
             savedSnapshot = sourceCode
+            saveSession()
             statusMessage = "Saved \(url.lastPathComponent)"
         } catch {
             documentBookmark = nil
@@ -312,17 +367,14 @@ final class IDEViewModel: ObservableObject {
         }
     }
 
-    private func clearDocumentReference() {
-        documentBookmark = nil
-    }
-
     func clearOutput() {
         cancelPendingInput()
         outputText = ""
         consoleOutput.clear()
         interpreter.screen.reset()
-        screenRevision += 1
+        refreshLiveOutput()
         showRunOutput = false
+        isOutputExpanded = false
     }
 
     func submitInputPrompt() {
@@ -351,21 +403,169 @@ final class IDEViewModel: ObservableObject {
     }
 
     func loadSampleProgram(_ program: SampleProgram) {
-        replaceSource(BasicSourceNormalizer.normalize(program.code), markSaved: true, clearHistory: true)
-        documentName = program.filename
-        clearDocumentReference()
+        openProgram(named: program.filename, source: BasicSourceNormalizer.normalize(program.code))
         showProgramLibrary = false
-        showWelcome = false
-        showRunOutput = false
+        showSurvivalGuide = false
+        presentEditor()
     }
 
+    /// Opens a bundled program and shows only its output.
+    func playSample(_ filename: String) {
+        guard let program = SampleProgramLibrary.all.first(where: { $0.filename == filename }) else { return }
+        loadSampleProgram(program)
+        isOutputExpanded = true
+        runProgram()
+    }
+
+    // MARK: - Learning
+
+    /// Opens the finished program that explains a chapter.
     func loadLesson(_ lesson: Lesson) {
-        replaceSource(lesson.starterCode, markSaved: true, clearHistory: true)
-        documentName = "LESSON.BAS"
-        clearDocumentReference()
+        openProgram(named: "LESSON.BAS", source: lesson.exampleCode)
+        progress.markOpened(lesson.id)
+        openedIDs = progress.openedIDs
         showSurvivalGuide = false
-        showWelcome = false
-        showRunOutput = false
+        presentEditor()
+    }
+
+    func startExercise(_ lesson: Lesson) {
+        openProgram(
+            named: lesson.exerciseFilename,
+            source: progress.draft(for: lesson.id) ?? lesson.exercise.starter,
+            lesson: lesson
+        )
+        showSurvivalGuide = false
+        presentEditor()
+    }
+
+    func resetExercise() {
+        guard let lesson = activeLesson else { return }
+        // A normal edit, so Undo brings the answer back.
+        sourceCode = lesson.exercise.starter
+        exerciseResult = nil
+        shownHints = 0
+    }
+
+    func showNextHint() {
+        guard let lesson = activeLesson else { return }
+        shownHints = min(shownHints + 1, lesson.exercise.hints.count)
+    }
+
+    func checkExercise() async {
+        guard let lesson = activeLesson, !isChecking, !isRunning else { return }
+        isChecking = true
+        defer { isChecking = false }
+        let source = sourceCode
+        let result = await ExerciseChecker.check(source, for: lesson.exercise)
+        // The learner may have moved on while the check was running.
+        guard activeLesson?.id == lesson.id, sourceCode == source else { return }
+        exerciseResult = result
+        lastErrorLine = result.errorLine
+        outputText = result.printed
+        picture = result.screen.flatMap(ScreenPicture.init)
+        drawnRevision = nil
+        saveDraftOfActiveExercise()
+        if result.passed {
+            progress.markSolved(lesson.id)
+            solvedIDs = progress.solvedIDs
+        }
+    }
+
+    /// Opens the guide at the chapter after the current exercise.
+    func openNextChapter() {
+        guard let lesson = activeLesson else { return }
+        let next = LessonCatalog.all.first { $0.chapter == lesson.chapter + 1 }
+        guideLessonID = (next ?? progress.nextLesson ?? lesson).id
+        showSurvivalGuide = true
+    }
+
+    func closeExercise() {
+        openProgram(named: "Untitled", source: "")
+    }
+
+    // MARK: - Opening and keeping programs
+
+    private func openProgram(named name: String, source: String, bookmark: Data? = nil, lesson: Lesson? = nil) {
+        if isRunning { stopProgram() }
+        let keptName = keepReplacedProgram()
+        replaceSource(source, markSaved: true, clearHistory: true)
+        documentName = name
+        documentBookmark = bookmark
+        activeLesson = lesson
+        exerciseResult = nil
+        shownHints = 0
+        lastErrorLine = nil
+        breakpoints = []
+        consoleOutput.clear()
+        interpreter.screen.reset()
+        refreshLiveOutput()
+        statusMessage = keptName.map { "\($0) kept: File > Restore Previous" } ?? ""
+        saveSession()
+    }
+
+    /// Nothing the user typed gets lost: answers become drafts, other unsaved code can be restored.
+    private func keepReplacedProgram() -> String? {
+        if activeLesson != nil {
+            saveDraftOfActiveExercise()
+            return nil
+        }
+        guard isDocumentDirty, !sourceCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        replacedPrograms.append(currentProgram)
+        session?.replaced = replacedPrograms
+        return documentName
+    }
+
+    func restorePreviousProgram() {
+        guard let program = replacedPrograms.popLast() else { return }
+        openProgram(named: program.name, source: program.source, bookmark: program.bookmark)
+        savedSnapshot = program.savedSource
+        // Keep the restored one reachable last, so repeating the command swaps the two programs.
+        session?.replaced = replacedPrograms
+        statusMessage = "Restored \(program.name)"
+        saveSession()
+        presentEditor()
+    }
+
+    private var currentProgram: SavedProgram {
+        SavedProgram(
+            name: documentName,
+            source: sourceCode,
+            savedSource: savedSnapshot,
+            bookmark: documentBookmark,
+            exerciseID: activeLesson?.id
+        )
+    }
+
+    private func open(_ saved: SavedProgram) {
+        replaceSource(saved.source, markSaved: false, clearHistory: true)
+        savedSnapshot = saved.savedSource
+        documentName = saved.name
+        documentBookmark = saved.bookmark
+        activeLesson = LessonCatalog.all.first { $0.id == saved.exerciseID }
+    }
+
+    private func saveDraftOfActiveExercise() {
+        guard let lesson = activeLesson else { return }
+        let isUntouched = sourceCode == lesson.exercise.starter
+        progress.saveDraft(isUntouched ? nil : sourceCode, for: lesson.id)
+    }
+
+    /// Writes the open program to disk now. Called on its own shortly after every edit.
+    func saveSession() {
+        autosaveTask?.cancel()
+        guard let session else { return }
+        saveDraftOfActiveExercise()
+        session.current = currentProgram
+    }
+
+    private func scheduleAutosave() {
+        guard session != nil else { return }
+        autosaveTask?.cancel()
+        autosaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            self?.saveSession()
+        }
     }
 
     func undoEdit() {
@@ -448,11 +648,6 @@ final class IDEViewModel: ObservableObject {
         jumpToLine(line)
     }
 
-    func checkLesson(_ lesson: Lesson) async -> LessonCheckResult {
-        let source = documentName == "LESSON.BAS" && !sourceCode.isEmpty ? sourceCode : lesson.starterCode
-        return await LessonChecker.check(source: source, expectedOutput: lesson.expectedOutput)
-    }
-
     func handleShortcut(_ action: IDEAction) {
         switch action {
         case .run:
@@ -508,12 +703,28 @@ final class IDEViewModel: ObservableObject {
             requestGoToLine()
         case .jumpToError:
             jumpToError()
+        case .toggleOutput:
+            showWelcome = false
+            isOutputExpanded.toggle()
+        case .largerText:
+            changeTextSize(by: 2)
+        case .smallerText:
+            changeTextSize(by: -2)
+        case .restorePrevious:
+            restorePreviousProgram()
+        case .checkExercise:
+            Task { await checkExercise() }
         }
+    }
+
+    private func changeTextSize(by step: Double) {
+        EditorFontSize.change(by: step, compact: UIScreen.main.traitCollection.horizontalSizeClass == .compact)
     }
 
     private func presentEditor() {
         showWelcome = false
         showRunOutput = false
+        isOutputExpanded = false
     }
 
     private func dismissModalSheets() {
@@ -524,8 +735,7 @@ final class IDEViewModel: ObservableObject {
     }
 
     private func finishRun() {
-        outputText = consoleOutput.buffer
-        screenRevision += 1
+        refreshLiveOutput()
         isRunning = false
         lastErrorLine = interpreter.lastErrorLine
         if let error = interpreter.lastError {
@@ -534,14 +744,28 @@ final class IDEViewModel: ObservableObject {
         runTask = nil
     }
 
+    /// Publishes text and picture only when they changed, so idle programs cost nothing.
     private func refreshLiveOutput() {
-        outputText = consoleOutput.buffer
-        screenRevision += 1
+        let text = consoleOutput.buffer
+        if text != outputText { outputText = text }
+
+        let screen = interpreter.screen
+        guard screen.isGraphicsMode else {
+            if picture != nil { picture = nil }
+            drawnRevision = nil
+            return
+        }
+        let revision = screen.revision
+        guard revision != drawnRevision else { return }
+        drawnRevision = revision
+        picture = ScreenPicture(screen.snapshot())
     }
 
     private func recordEdit(from oldValue: String) {
         findCursor = nil
-        guard !isApplyingHistory, oldValue != sourceCode else { return }
+        guard oldValue != sourceCode else { return }
+        scheduleAutosave()
+        guard !isApplyingHistory else { return }
         undoStack.append(oldValue)
         if undoStack.count > 200 {
             undoStack.removeFirst()
@@ -611,6 +835,11 @@ enum IDEAction: String {
     case redo
     case goToLine
     case jumpToError
+    case toggleOutput
+    case largerText
+    case smallerText
+    case restorePrevious
+    case checkExercise
 }
 
 extension IDEViewModel: QBInputHandler {

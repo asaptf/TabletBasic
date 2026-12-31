@@ -20,7 +20,7 @@ final class TabletBasicUITests: XCTestCase {
     func testDismissWelcomeShowsEditor() throws {
         try dismissWelcome()
         XCTAssertTrue(app.staticTexts["Untitled"].exists)
-        XCTAssertTrue(app.staticTexts["Immediate"].exists)
+        XCTAssertTrue(app.staticTexts["cursorPosition"].exists)
     }
 
     func testLoadMathBasAndRunFromSampleLibrary() throws {
@@ -51,15 +51,11 @@ final class TabletBasicUITests: XCTestCase {
     func testFileMenuDoesNotPushContentDown() throws {
         try dismissWelcome()
 
-        let statusBar = app.staticTexts["Immediate"]
+        let statusBar = app.staticTexts["cursorPosition"]
         XCTAssertTrue(statusBar.waitForExistence(timeout: 3))
         let yBefore = statusBar.frame.origin.y
 
-        app.revealMainMenuIfNeeded()
-        let menuFile = app.buttons["menuFile"]
-        if menuFile.waitForExistence(timeout: 1) {
-            menuFile.tap()
-        }
+        app.buttons["menuFile"].tap()
         XCTAssertTrue(app.buttons["menuItem_File_Open Sample Program..."].waitForExistence(timeout: 2))
 
         let yDuringMenu = statusBar.frame.origin.y
@@ -116,30 +112,20 @@ final class TabletBasicUITests: XCTestCase {
         XCTAssertTrue(app.textViews["sourceEditor"].waitForExistence(timeout: 3))
     }
 
-    func testCompactMenuItemsAreHittable() throws {
+    func testEveryMenuFitsOnTheScreen() throws {
         try dismissWelcome()
-
-        let overflow = app.buttons["menuOverflow"]
-        guard overflow.waitForExistence(timeout: 2) else {
-            throw XCTSkip("Regular menu layout — compact overflow not shown")
+        let lastItems = [
+            "File": "Clear Output", "Edit": "Insert Line Numbers", "View": "Smaller Text",
+            "Run": "Toggle Breakpoint", "Help": "About"
+        ]
+        let screen = app.windows.firstMatch.frame
+        for (menu, item) in lastItems {
+            app.buttons["menu\(menu)"].tap()
+            let button = app.buttons["menuItem_\(menu)_\(item)"].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 3), menu)
+            XCTAssertTrue(screen.contains(button.frame), "\(menu) > \(item) leaves the screen")
+            app.buttons["menu\(menu)"].tap()
         }
-
-        overflow.tap()
-        let newFile = app.buttons["menuItem_File_New..."].firstMatch
-        XCTAssertTrue(newFile.waitForExistence(timeout: 3))
-        XCTAssertTrue(newFile.isHittable, "Menu items should be tappable above the document title")
-
-        let about = app.buttons["menuItem_Help_About"].firstMatch
-        XCTAssertTrue(about.waitForExistence(timeout: 3))
-        if !about.isHittable {
-            app.scrollViews.firstMatch.swipeUp()
-        }
-        XCTAssertTrue(about.isHittable, "Bottom menu items should be reachable by scrolling")
-
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = "Compact Menu Open"
-        attachment.lifetime = .keepAlways
-        add(attachment)
     }
 
     func testCaptureAppStoreScreenshots() throws {
@@ -162,21 +148,27 @@ final class TabletBasicUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Sample Programs"].waitForExistence(timeout: 5))
         try saveScreenshot("03_\(prefix)_samples", to: outputURL)
 
-        relaunchForScreenshot(sample: "MOIRE.BAS")
+        relaunchForScreenshot(sample: "TORUS.BAS")
         app.tapMenuItem(menu: "Run", item: "Start")
-        XCTAssertTrue(app.staticTexts["programOutput"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["returnToEditor"].waitForExistence(timeout: 10))
+        sleep(6)  // drawn, and turning through its colors
         try saveScreenshot("04_\(prefix)_graphics", to: outputURL)
 
         relaunchForScreenshot(sample: nil)
         try dismissWelcome()
         app.tapMenuItem(menu: "Help", item: "Learning Guide")
-        XCTAssertTrue(app.navigationBars["TabletBasic Learning Guide"].waitForExistence(timeout: 5))
-        if app.staticTexts["Hello, World!"].waitForExistence(timeout: 2) {
-            app.staticTexts["Hello, World!"].tap()
+        XCTAssertTrue(app.navigationBars["Learning Guide"].waitForExistence(timeout: 5))
+        if !app.buttons["Start exercise"].waitForExistence(timeout: 2) {
+            app.staticTexts["Hello, World!"].firstMatch.tap()
         }
-        _ = app.buttons["Open in Editor"].waitForExistence(timeout: 3)
+        XCTAssertTrue(app.buttons["Start exercise"].waitForExistence(timeout: 3))
         try saveScreenshot("05_\(prefix)_lessons", to: outputURL)
+
+        app.buttons["Start exercise"].tap()
+        let check = app.buttons["Check"]
+        XCTAssertTrue(check.waitForExistence(timeout: 5))
+        check.tap()
+        sleep(1)
+        try saveScreenshot("06_\(prefix)_exercise", to: outputURL)
     }
 
     private func dismissWelcome() throws {

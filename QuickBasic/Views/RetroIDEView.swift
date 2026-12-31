@@ -3,41 +3,34 @@ import UniformTypeIdentifiers
 
 struct RetroIDEView: View {
     @ObservedObject var viewModel: IDEViewModel
-    @FocusState private var editorFocused: Bool
+    @FocusState private var workspaceFocused: Bool
     @State private var isMenuOpen = false
 
     var body: some View {
         GeometryReader { container in
+            let isTypingInTightSpace = viewModel.isEditingSource
+                && !viewModel.isOutputExpanded
+                && container.size.height < LayoutMetrics.fullLayoutMinimumHeight
+
             VStack(spacing: 0) {
                 DOSMenuBar(viewModel: viewModel, isMenuOpen: $isMenuOpen, containerSize: container.size)
                     .zIndex(isMenuOpen ? 100 : 0)
+
+                if viewModel.activeLesson != nil, !viewModel.showWelcome, !viewModel.isOutputExpanded {
+                    ExerciseBar(viewModel: viewModel, maximumHeight: container.size.height * 0.4)
+                }
 
                 ZStack {
                     QBTheme.background
 
                     if viewModel.showWelcome {
-                        WelcomeDialogView(
-                            onEnter: { viewModel.handleShortcut(.dismissWelcomeToGuide) },
-                            onEscape: { viewModel.handleShortcut(.dismissWelcome) }
-                        )
+                        WelcomeDialogView(viewModel: viewModel)
                     } else {
-                        GeometryReader { geometry in
-                            VStack(spacing: 0) {
-                                CodeEditorView(
-                                    text: $viewModel.sourceCode,
-                                    cursorLine: $viewModel.cursorLine,
-                                    cursorColumn: $viewModel.cursorColumn,
-                                    command: $viewModel.editorCommand
-                                )
-                                .focused($editorFocused)
-                                .frame(maxHeight: .infinity)
-
-                                outputSplitBar
-
-                                RunOutputView(viewModel: viewModel)
-                                    .frame(height: outputPaneHeight(in: geometry.size.height))
-                            }
-                        }
+                        WorkspaceView(viewModel: viewModel, showsOutput: !isTypingInTightSpace)
+                            // Takes the keyboard while a program runs, so INKEY$ can read it.
+                            .focusable(viewModel.isRunning)
+                            .focused($workspaceFocused)
+                            .focusEffectDisabled()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -55,15 +48,15 @@ struct RetroIDEView: View {
                     }
                 }
 
-                ImmediateWindowView(text: $viewModel.immediateInput) {
-                    viewModel.handleShortcut(.runImmediate)
+                if !isTypingInTightSpace {
+                    ImmediateWindowView(text: $viewModel.immediateInput) {
+                        viewModel.handleShortcut(.runImmediate)
+                    }
+                    // The welcome dialog takes the Return key.
+                    .allowsHitTesting(!viewModel.showWelcome)
                 }
 
-                StatusBarView(
-                    modeLabel: viewModel.isRunning ? "Running" : "Immediate",
-                    statusMessage: viewModel.statusMessage,
-                    onStatusTap: viewModel.canJumpToError ? { viewModel.jumpToError() } : nil
-                )
+                StatusBarView(viewModel: viewModel)
             }
             .overlay {
                 if viewModel.showInputPrompt {
@@ -72,7 +65,9 @@ struct RetroIDEView: View {
             }
         }
         .background(QBTheme.background)
-        .onAppear { editorFocused = true }
+        .onChange(of: viewModel.isRunning) { _, isRunning in
+            workspaceFocused = isRunning
+        }
         .qbKeyboardShortcuts(viewModel: viewModel)
         .sheet(isPresented: $viewModel.showHelp) {
             HelpView()
@@ -104,91 +99,6 @@ struct RetroIDEView: View {
         ) { result in
             viewModel.handleExportedFile(result)
         }
-    }
-
-    private var outputSplitBar: some View {
-        HStack(spacing: 8) {
-            Text("OUTPUT")
-                .font(QBTheme.monoSmall)
-                .foregroundStyle(QBTheme.menuText)
-            if viewModel.isRunning {
-                Text("Running...")
-                    .font(QBTheme.monoSmall)
-                    .foregroundStyle(QBTheme.statusSecondaryText)
-            }
-            Spacer(minLength: 0)
-            Button("Edit") {
-                viewModel.handleShortcut(.returnToEditor)
-            }
-            .font(QBTheme.monoSmall)
-            .foregroundStyle(QBTheme.menuText)
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("returnToEditor")
-            if viewModel.isRunning {
-                Button("Stop") {
-                    viewModel.handleShortcut(.stop)
-                }
-                .font(QBTheme.monoSmall)
-                .foregroundStyle(QBTheme.menuText)
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("stopProgram")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(QBTheme.menuBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(QBTheme.menuText.opacity(0.45))
-                .frame(height: 1)
-        }
-    }
-
-    private func outputPaneHeight(in totalHeight: CGFloat) -> CGFloat {
-        LayoutMetrics.outputPaneHeight(totalHeight: totalHeight, hasGraphics: viewModel.hasGraphicsOutput)
-    }
-}
-
-private struct RunOutputView: View {
-    @ObservedObject var viewModel: IDEViewModel
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    private var hasGraphics: Bool {
-        viewModel.screen.isGraphicsMode
-    }
-
-    private var compactLayout: Bool {
-        LayoutMetrics.isCompact(horizontalSizeClass)
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            VStack(spacing: 0) {
-                if hasGraphics {
-                    GraphicsCanvasView(screen: viewModel.screen, revision: viewModel.screenRevision)
-                        .layoutPriority(1)
-                        .padding(.horizontal, 8)
-                }
-
-                ScrollView {
-                    Text(viewModel.outputText.isEmpty ? " " : viewModel.outputText)
-                        .accessibilityIdentifier("programOutput")
-                        .font(compactLayout ? QBTheme.monoSmall : QBTheme.monoFont)
-                        .foregroundStyle(QBTheme.editorText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                }
-                .frame(
-                    maxHeight: LayoutMetrics.outputTextMaxHeight(
-                        compact: compactLayout,
-                        totalHeight: geometry.size.height,
-                        hasGraphics: hasGraphics
-                    )
-                )
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-        }
-        .background(QBTheme.background)
     }
 }
 
@@ -239,8 +149,7 @@ private struct InputPromptOverlay: View {
                     }
                     .accessibilityIdentifier("inputPromptOK")
                 }
-                .font(QBTheme.dialogFont)
-                .buttonStyle(.plain)
+                .buttonStyle(DOSButtonStyle())
             }
             .multilineTextAlignment(.center)
             .foregroundStyle(QBTheme.dialogText)

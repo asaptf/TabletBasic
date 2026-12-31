@@ -1,14 +1,15 @@
 import SwiftUI
 import UIKit
 
-struct DOSMenuItem: Identifiable {
-    let id = UUID()
+struct DOSMenuItem {
     let title: String
     let action: IDEAction?
     let enabled: Bool
+    let shortcut: String
 
-    init(_ title: String, action: IDEAction?, enabled: Bool = true) {
+    init(_ title: String, _ shortcut: String = "", action: IDEAction?, enabled: Bool = true) {
         self.title = title
+        self.shortcut = shortcut
         self.action = action
         self.enabled = enabled
     }
@@ -17,8 +18,7 @@ struct DOSMenuItem: Identifiable {
     var isSeparator: Bool { action == nil && title == "—" }
 }
 
-struct DOSMenuDefinition: Identifiable {
-    let id = UUID()
+struct DOSMenuDefinition {
     let title: String
     let items: [DOSMenuItem]
 }
@@ -29,43 +29,47 @@ struct DOSMenuBar: View {
     let containerSize: CGSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var openMenuTitle: String?
-    @State private var compactMenuOpen = false
     @State private var highlightedIndex: Int = 0
     @State private var anchors: [Int: CGFloat] = [:]
 
     private var menus: [DOSMenuDefinition] {
         [
             DOSMenuDefinition(title: "File", items: [
-                .init("New...", action: .newFile),
-                .init("Open...", action: .openFile),
-                .init("Save", action: .saveFile),
+                .init("New...", "⌘N", action: .newFile),
+                .init("Open...", "⌘O", action: .openFile),
+                .init("Save", "⌘S", action: .saveFile),
                 .init("Save As...", action: .saveAsFile),
                 .init("Open Sample Program...", action: .openSamples),
+                .init("Restore Previous", action: .restorePrevious, enabled: viewModel.canRestoreProgram),
                 .separator,
                 .init("Clear Output", action: .clear)
             ]),
             DOSMenuDefinition(title: "Edit", items: [
-                .init("Undo", action: .undo, enabled: viewModel.canUndo),
-                .init("Redo", action: .redo, enabled: viewModel.canRedo),
+                .init("Undo", "⌘Z", action: .undo, enabled: viewModel.canUndo),
+                .init("Redo", "⇧⌘Z", action: .redo, enabled: viewModel.canRedo),
                 .separator,
-                .init("Find...", action: .find),
-                .init("Find Next", action: .findNext, enabled: !viewModel.findQuery.isEmpty),
-                .init("Go to Line...", action: .goToLine),
+                .init("Find...", "⌘F", action: .find),
+                .init("Find Next", "⌘G", action: .findNext, enabled: !viewModel.findQuery.isEmpty),
+                .init("Go to Line...", "⌘L", action: .goToLine),
                 .separator,
                 .init("Insert Line Numbers", action: .insertLineNumber)
             ]),
             DOSMenuDefinition(title: "View", items: [
                 .init("Return to Editor", action: .returnToEditor),
-                .init("Go to Error", action: .jumpToError, enabled: viewModel.canJumpToError)
+                .init("Output Full Screen", "F6", action: .toggleOutput),
+                .init("Go to Error", action: .jumpToError, enabled: viewModel.canJumpToError),
+                .separator,
+                .init("Larger Text", action: .largerText),
+                .init("Smaller Text", action: .smallerText)
             ]),
             DOSMenuDefinition(title: "Run", items: [
-                .init("Start", action: .run, enabled: !viewModel.isRunning),
+                .init("Start", "F5", action: .run, enabled: !viewModel.isRunning),
                 .init("Restart", action: .run),
-                .init("Stop", action: .stop, enabled: viewModel.isRunning),
+                .init("Stop", "Esc", action: .stop, enabled: viewModel.isRunning),
                 .separator,
-                .init("Step", action: .step),
-                .init("Continue", action: .continueRun),
-                .init("Toggle Breakpoint", action: .toggleBreakpoint)
+                .init("Step", "F8", action: .step),
+                .init("Continue", "F5", action: .continueRun, enabled: viewModel.isPaused),
+                .init("Toggle Breakpoint", "F9", action: .toggleBreakpoint)
             ]),
             DOSMenuDefinition(title: "Help", items: [
                 .init("Help (F1)", action: .help),
@@ -81,67 +85,82 @@ struct DOSMenuBar: View {
     }
 
     private var menuBarRowHeight: CGFloat {
-        compactLayout ? 32 : 28
+        compactLayout ? 44 : 40
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if compactLayout {
-                compactMenuBarRow
-            } else {
-                regularMenuBarRow
-            }
-
-            Text(viewModel.documentTitle)
-                .font(compactLayout ? QBTheme.monoSmall : QBTheme.monoMenu)
-                .foregroundStyle(QBTheme.menuText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 8)
-                .padding(.bottom, compactLayout ? 6 : 4)
+            menuBarRow
+            titleRow
         }
-        .background(QBTheme.menuBackground)
+        .background(QBTheme.background)
         .overlay(alignment: .topLeading) {
             menuDropdownOverlay
         }
         .onChange(of: openMenuTitle) { _, newValue in
-            isMenuOpen = newValue != nil || compactMenuOpen
-        }
-        .onChange(of: compactMenuOpen) { _, open in
-            isMenuOpen = open || openMenuTitle != nil
+            isMenuOpen = newValue != nil
         }
         .onChange(of: isMenuOpen) { _, open in
             if !open {
                 openMenuTitle = nil
-                compactMenuOpen = false
                 highlightedIndex = 0
             }
         }
-        .onChange(of: containerSize) { _, _ in
+        // The height also changes when opening a menu hides the keyboard.
+        .onChange(of: containerSize.width) { _, _ in
             closeMenu()
         }
     }
 
+    /// The program name in the frame of its window, as in QuickBASIC.
+    private var titleRow: some View {
+        HStack(spacing: 0) {
+            frameLine
+            Text(viewModel.documentTitle)
+                .font(compactLayout ? QBTheme.monoSmall : QBTheme.monoMenu)
+                .foregroundStyle(QBTheme.barText)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 1)
+                .background(QBTheme.barBackground)
+                .layoutPriority(1)
+            frameLine
+        }
+        .padding(.horizontal, 6)
+        .frame(height: titleRowHeight)
+    }
+
+    private var frameLine: some View {
+        Rectangle()
+            .fill(QBTheme.menuText.opacity(0.6))
+            .frame(height: 1)
+            .frame(maxWidth: .infinity)
+    }
+
+    private var runButton: some View {
+        Button(viewModel.isRunning ? "■ Stop" : "► Run") {
+            closeMenu()
+            viewModel.handleShortcut(viewModel.isRunning ? .stop : .run)
+        }
+        .buttonStyle(DOSButtonStyle(kind: viewModel.isRunning ? .stop : .go))
+        .fixedSize()
+        .accessibilityLabel(viewModel.isRunning ? "Stop" : "Run")
+        .accessibilityIdentifier("quickRun")
+    }
+
     @ViewBuilder
     private var menuDropdownOverlay: some View {
-        if compactLayout && compactMenuOpen {
-            compactOverflowMenu
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 4)
-                .offset(y: menuBarRowHeight)
-        } else if !compactLayout,
-                  let openTitle = openMenuTitle,
-                  let menu = menus.first(where: { $0.title == openTitle }),
-                  let menuIndex = menus.firstIndex(where: { $0.title == openTitle }) {
+        if let menuIndex = menus.firstIndex(where: { $0.title == openMenuTitle }) {
+            let menu = menus[menuIndex]
+            let rightmost = max(4, containerSize.width - dropdownWidth(for: menu) - 4)
             dosDropdown(menu: menu)
-                .offset(x: anchors[menuIndex] ?? menuXOffset(for: menuIndex), y: menuBarRowHeight)
+                .offset(x: min(anchors[menuIndex] ?? 4, rightmost), y: menuBarRowHeight)
         }
     }
 
-    private var regularMenuBarRow: some View {
+    private var menuBarRow: some View {
         HStack(spacing: 0) {
-            ForEach(Array(menus.enumerated()), id: \.element.id) { index, menu in
+            ForEach(Array(menus.enumerated()), id: \.element.title) { index, menu in
                 menuBarButton(menu)
                     .background(
                         GeometryReader { geo in
@@ -153,132 +172,21 @@ struct DOSMenuBar: View {
                     )
             }
             Spacer(minLength: 0)
+            runButton
         }
-        .padding(.horizontal, 2)
-        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
         .frame(height: menuBarRowHeight)
+        .background(QBTheme.barBackground)
         .coordinateSpace(name: "menubar")
         .onPreferenceChange(MenuAnchorKey.self) { anchors = $0 }
     }
 
-    private var compactMenuBarRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                dismissKeyboard()
-                compactMenuOpen.toggle()
-                if compactMenuOpen {
-                    openMenuTitle = nil
-                }
-            } label: {
-                Text("⋯")
-                    .font(.system(size: 22, weight: .bold, design: .monospaced))
-                    .foregroundStyle(compactMenuOpen ? QBTheme.menuBarActiveText : QBTheme.menuText)
-                    .frame(width: 36, height: 28)
-                    .background(compactMenuOpen ? QBTheme.menuBarActiveBackground : Color.clear)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("menuOverflow")
-            .accessibilityLabel("Menu")
+    private var titleRowHeight: CGFloat { 24 }
 
-            Text("Menu")
-                .font(QBTheme.monoMenu)
-                .foregroundStyle(QBTheme.menuText)
-
-            Spacer(minLength: 0)
-
-            Button {
-                closeMenu()
-                viewModel.handleShortcut(.run)
-            } label: {
-                Text("Run")
-                    .font(QBTheme.monoMenu.weight(.semibold))
-                    .foregroundStyle(QBTheme.menuText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("quickRun")
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .frame(height: menuBarRowHeight)
-    }
-
-    private var compactOverflowMenuContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(menus) { menu in
-                Text(menu.title)
-                    .font(QBTheme.monoMenu.weight(.bold))
-                    .foregroundStyle(QBTheme.dosMenuText)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
-                    .padding(.bottom, 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(QBTheme.dosMenuBackground)
-
-                ForEach(menu.items) { item in
-                    menuItemRow(item, menu: menu, compact: true)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var compactOverflowMenu: some View {
-        let idealHeight = compactOverflowIdealHeight
-        let availableHeight = compactOverflowAvailableHeight
-        let menuBody = compactOverflowMenuBody(
-            idealHeight: idealHeight,
-            availableHeight: availableHeight
-        )
-
-        menuBody
-            .frame(width: compactOverflowWidth)
-            .background(QBTheme.dosMenuBackground)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(QBTheme.dosMenuBorder, lineWidth: 2)
-            )
-            .shadow(color: .black.opacity(0.25), radius: 0, x: 1, y: 1)
-    }
-
-    @ViewBuilder
-    private func compactOverflowMenuBody(idealHeight: CGFloat, availableHeight: CGFloat) -> some View {
-        if idealHeight <= availableHeight {
-            compactOverflowMenuContent
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            ScrollView {
-                compactOverflowMenuContent
-            }
-            .frame(height: availableHeight)
-        }
-    }
-
-    private var compactOverflowWidth: CGFloat {
-        let maxLen = menus.flatMap(\.items).map(\.title.count).max() ?? 20
-        let preferred = CGFloat(max(220, maxLen * 9 + 40))
-        return max(0, min(containerSize.width - 16, min(320, preferred)))
-    }
-
-    private var documentNameRowHeight: CGFloat {
-        compactLayout ? 28 : 24
-    }
-
-    private var compactOverflowIdealHeight: CGFloat {
-        let allItems = menus.flatMap(\.items)
-        return LayoutMetrics.compactOverflowContentHeight(
-            sectionCount: menus.count,
-            itemCount: allItems.filter { !$0.isSeparator }.count,
-            separatorCount: allItems.filter(\.isSeparator).count
-        )
-    }
-
-    private var compactOverflowAvailableHeight: CGFloat {
-        LayoutMetrics.compactOverflowAvailableHeight(
+    private var availableDropdownHeight: CGFloat {
+        LayoutMetrics.dropdownAvailableHeight(
             screenHeight: containerSize.height,
-            menuHeaderHeight: menuBarRowHeight + documentNameRowHeight,
-            safeAreaTop: 0
+            menuHeaderHeight: menuBarRowHeight + titleRowHeight
         )
     }
 
@@ -288,7 +196,7 @@ struct DOSMenuBar: View {
             if isOpen {
                 closeMenu()
             } else {
-                compactMenuOpen = false
+                dismissKeyboard()
                 openMenuTitle = menu.title
                 highlightedIndex = firstSelectableIndex(in: menu)
                 isMenuOpen = true
@@ -296,10 +204,13 @@ struct DOSMenuBar: View {
         } label: {
             Text(menu.title)
                 .font(QBTheme.monoMenu)
-                .foregroundStyle(isOpen ? QBTheme.menuBarActiveText : QBTheme.menuText)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
+                .foregroundStyle(isOpen ? QBTheme.menuBarActiveText : QBTheme.barText)
+                .fixedSize()
+                .padding(.horizontal, compactLayout ? 8 : 12)
+                .frame(height: 32)
                 .background(isOpen ? QBTheme.menuBarActiveBackground : Color.clear)
+                .frame(height: menuBarRowHeight)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("menu\(menu.title)")
@@ -308,11 +219,11 @@ struct DOSMenuBar: View {
     private func dosDropdown(menu: DOSMenuDefinition) -> some View {
         let itemWidth = dropdownWidth(for: menu)
 
-        let idealHeight = CGFloat(menu.items.filter { !$0.isSeparator }.count) * 25
+        let idealHeight = CGFloat(menu.items.filter { !$0.isSeparator }.count) * LayoutMetrics.menuItemHeight
             + CGFloat(menu.items.filter(\.isSeparator).count) * 7 + 4
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(menu.items.enumerated()), id: \.element.id) { index, item in
+                ForEach(Array(menu.items.enumerated()), id: \.offset) { index, item in
                     menuItemRow(item, menu: menu, width: itemWidth, highlighted: highlightedIndex == index)
                         .onHover { hovering in
                             if hovering && item.enabled {
@@ -324,7 +235,7 @@ struct DOSMenuBar: View {
             .padding(.vertical, 2)
         }
         .frame(width: min(itemWidth, max(0, containerSize.width - 8)),
-               height: min(idealHeight, compactOverflowAvailableHeight))
+               height: min(idealHeight, availableDropdownHeight))
         .background(QBTheme.dosMenuBackground)
         .overlay(
             Rectangle()
@@ -337,16 +248,15 @@ struct DOSMenuBar: View {
     private func menuItemRow(
         _ item: DOSMenuItem,
         menu: DOSMenuDefinition,
-        width: CGFloat? = nil,
-        highlighted: Bool = false,
-        compact: Bool = false
+        width: CGFloat,
+        highlighted: Bool = false
     ) -> some View {
-        let verticalPadding: CGFloat = compact ? 2 : 3
+        let verticalPadding: CGFloat = 3
 
         if item.isSeparator {
             Rectangle()
                 .fill(QBTheme.dosMenuBorder)
-                .frame(width: (width ?? compactOverflowWidth) - 8, height: 1)
+                .frame(width: width - 8, height: 1)
                 .padding(.horizontal, 4)
                 .padding(.vertical, verticalPadding)
         } else {
@@ -364,13 +274,17 @@ struct DOSMenuBar: View {
                                 ? (highlighted ? QBTheme.dosMenuHighlightText : QBTheme.dosMenuText)
                                 : QBTheme.dosMenuDisabledText
                         )
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 12)
+                    Text(item.shortcut)
+                        .font(QBTheme.monoSmall)
+                        .foregroundStyle(highlighted ? QBTheme.dosMenuHighlightText : QBTheme.dosMenuDisabledText)
+                        .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, verticalPadding)
+                .frame(height: LayoutMetrics.menuItemHeight)
                 .frame(width: width, alignment: .leading)
-                .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
                 .background(highlighted && item.enabled ? QBTheme.dosMenuHighlightBackground : QBTheme.dosMenuBackground)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!item.enabled)
@@ -379,12 +293,8 @@ struct DOSMenuBar: View {
     }
 
     private func dropdownWidth(for menu: DOSMenuDefinition) -> CGFloat {
-        let maxLen = menu.items.map { $0.title.count }.max() ?? 12
+        let maxLen = menu.items.map { $0.title.count + $0.shortcut.count + 2 }.max() ?? 12
         return CGFloat(max(160, maxLen * 9 + 32))
-    }
-
-    private func menuXOffset(for index: Int) -> CGFloat {
-        CGFloat(index) * 72 + 4
     }
 
     private func firstSelectableIndex(in menu: DOSMenuDefinition) -> Int {
@@ -393,7 +303,6 @@ struct DOSMenuBar: View {
 
     func closeMenu() {
         openMenuTitle = nil
-        compactMenuOpen = false
         highlightedIndex = 0
         isMenuOpen = false
     }

@@ -7,5 +7,9 @@ struct TabletBasicApp: App {
             RootView()
                 .preferredColorScheme(.dark)
         }
+        .commands {
+            // The app has its own DOS menus, and its editor its own undo history.
+            CommandGroup(replacing: .undoRedo) {}
+        }
     }
 }

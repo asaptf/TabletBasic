@@ -38,15 +38,8 @@ enum BasicSyntaxHighlighter {
         colors: SyntaxColors = .dosBlue
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.minimumLineHeight = lineHeight
-        paragraphStyle.maximumLineHeight = lineHeight
-
-        let defaultAttributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: colors.plain,
-            .paragraphStyle: paragraphStyle
-        ]
+        let defaultAttributes = baseAttributes(font: font, lineHeight: lineHeight, colors: colors)
+        let paragraphStyle = paragraphStyle(font: font, lineHeight: lineHeight)
 
         guard !text.isEmpty else {
             return NSAttributedString(string: "", attributes: defaultAttributes)
@@ -66,6 +59,62 @@ enum BasicSyntaxHighlighter {
             )
         }
 
+        return result
+    }
+
+    static func baseAttributes(
+        font: UIFont,
+        lineHeight: CGFloat,
+        colors: SyntaxColors = .dosBlue
+    ) -> [NSAttributedString.Key: Any] {
+        [.font: font, .foregroundColor: colors.plain, .paragraphStyle: paragraphStyle(font: font, lineHeight: lineHeight)]
+    }
+
+    private static func paragraphStyle(font: UIFont, lineHeight: CGFloat) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        // The rest of a wrapped line is set in, so it does not look like a new statement.
+        style.headIndent = ("0000" as NSString).size(withAttributes: [.font: font]).width
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
+        return style
+    }
+
+    /// QuickBASIC wrote keywords in capitals as soon as you left a line. Text and comments stay as typed.
+    static func capitalizingKeywords(in text: String, line: Int) -> String {
+        var lines = text.components(separatedBy: "\n")
+        guard lines.indices.contains(line - 1) else { return text }
+        lines[line - 1] = capitalizingKeywords(in: lines[line - 1])
+        return lines.joined(separator: "\n")
+    }
+
+    private static func capitalizingKeywords(in line: String) -> String {
+        var result = ""
+        var word = ""
+        var isQuoted = false
+
+        func finishWord() -> Bool {
+            defer { word = "" }
+            guard Keyword.lookup[word.lowercased()] != nil else {
+                result += word
+                return false
+            }
+            result += word.uppercased()
+            return word.lowercased() == "rem"
+        }
+
+        for index in line.indices {
+            let character = line[index]
+            if !isQuoted, character.isLetter || character.isNumber || character == "_" {
+                word.append(character)
+                continue
+            }
+            if finishWord() || (character == "'" && !isQuoted) {
+                return result + line[index...]
+            }
+            if character == "\"" { isQuoted.toggle() }
+            result.append(character)
+        }
+        _ = finishWord()
         return result
     }
 
@@ -148,7 +197,7 @@ enum BasicSyntaxHighlighter {
             if character.isNumber || (character == "." && nextCharacter(in: line, after: index)?.isNumber == true) {
                 let start = index
                 var end = index
-                var sawDot = character == "."
+                var sawDot = false
                 while end < line.endIndex {
                     let current = line[end]
                     if current.isNumber {
@@ -238,35 +287,26 @@ enum BasicSyntaxHighlighter {
     }
 }
 
+/// A read-only listing. It grows with the code; the page around it scrolls.
 struct BasicCodePreview: View {
     let code: String
     var fontSize: CGFloat = 14
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            Text(attributedCode)
-                .font(.system(size: fontSize, design: .monospaced))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-        }
-        .frame(minHeight: 160, maxHeight: 320)
-        .padding(12)
-        .background(QBTheme.editorBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(QBTheme.menuText.opacity(0.22), lineWidth: 1)
-        )
+        Text(attributedCode)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(QBTheme.immediateBackground)
+            .overlay(Rectangle().strokeBorder(QBTheme.menuText.opacity(0.35), lineWidth: 1))
     }
 
     private var attributedCode: AttributedString {
         let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        let lineHeight = EditorTypography.lineHeight(for: font)
-        let highlighted = BasicSyntaxHighlighter.attributedString(
+        return AttributedString(BasicSyntaxHighlighter.attributedString(
             from: code,
             font: font,
-            lineHeight: lineHeight
-        )
-        return AttributedString(highlighted)
+            lineHeight: EditorTypography.lineHeight(for: font)
+        ))
     }
 }

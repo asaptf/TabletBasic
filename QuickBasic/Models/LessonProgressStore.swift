@@ -1,23 +1,41 @@
 import Foundation
 
-enum LessonProgressStore {
-    static let storageKey = "tabletbasic.completedLessonIDs"
+/// Remembers which chapters were opened, which exercises were solved, and unfinished answers.
+struct LessonProgressStore {
+    /// Chapters marked done by versions before 1.2, when no exercise had to be solved.
+    static let openedKey = "tabletbasic.completedLessonIDs"
+    static let solvedKey = "tabletbasic.solvedExerciseIDs"
+    static let draftsKey = "tabletbasic.exerciseDrafts"
 
-    static func completedIDs(defaults: UserDefaults = .standard) -> Set<String> {
-        Set(defaults.stringArray(forKey: storageKey) ?? [])
+    var defaults: UserDefaults = .standard
+
+    var openedIDs: Set<String> { Set(defaults.stringArray(forKey: Self.openedKey) ?? []) }
+    var solvedIDs: Set<String> { Set(defaults.stringArray(forKey: Self.solvedKey) ?? []) }
+
+    /// The first chapter whose exercise is not solved yet.
+    var nextLesson: Lesson? {
+        let solved = solvedIDs
+        return LessonCatalog.all.first { !solved.contains($0.id) }
     }
 
-    static func isComplete(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        completedIDs(defaults: defaults).contains(id)
+    func markOpened(_ id: String) { insert(id, forKey: Self.openedKey) }
+    func markSolved(_ id: String) { insert(id, forKey: Self.solvedKey) }
+
+    func draft(for id: String) -> String? { drafts[id] }
+
+    func saveDraft(_ source: String?, for id: String) {
+        var all = drafts
+        all[id] = source
+        defaults.set(all, forKey: Self.draftsKey)
     }
 
-    static func markComplete(_ id: String, defaults: UserDefaults = .standard) {
-        var ids = completedIDs(defaults: defaults)
+    private var drafts: [String: String] {
+        defaults.dictionary(forKey: Self.draftsKey) as? [String: String] ?? [:]
+    }
+
+    private func insert(_ id: String, forKey key: String) {
+        var ids = Set(defaults.stringArray(forKey: key) ?? [])
         ids.insert(id)
-        defaults.set(Array(ids).sorted(), forKey: storageKey)
-    }
-
-    static func reset(defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: storageKey)
+        defaults.set(ids.sorted(), forKey: key)
     }
 }

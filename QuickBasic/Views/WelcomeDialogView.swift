@@ -1,61 +1,66 @@
 import SwiftUI
 
 struct WelcomeDialogView: View {
-    let onEnter: () -> Void
-    let onEscape: () -> Void
+    @ObservedObject var viewModel: IDEViewModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var compactLayout: Bool {
         LayoutMetrics.isCompact(horizontalSizeClass)
     }
 
+    private var learningTitle: String {
+        guard let next = viewModel.progress.nextLesson else { return "Learning Guide" }
+        return viewModel.solvedIDs.isEmpty ? "Start learning" : "Continue learning: chapter \(next.chapter)"
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
-
-            VStack(spacing: 10) {
+        ScrollView {
+            VStack(spacing: 6) {
                 Text("Welcome to")
-                    .font(QBTheme.dialogFont)
                 Text(AppBranding.fullTitle)
-                    .font(QBTheme.dialogFont)
+                    .fontWeight(.bold)
                 Text(AppBranding.copyright)
-                    .font(QBTheme.dialogFont)
-                Text("All rights reserved.")
-                    .font(QBTheme.dialogFont)
-                    .padding(.bottom, 8)
+                    .foregroundStyle(QBTheme.dialogText.opacity(0.75))
 
-                Button(action: onEnter) {
-                    Text(compactLayout
-                         ? "Open Learning Guide"
-                         : "< Press Enter to see the \(AppBranding.name) Learning Guide >")
-                        .font(QBTheme.dialogFont)
+                VStack(spacing: 10) {
+                    Button(learningTitle) { viewModel.handleShortcut(.dismissWelcomeToGuide) }
+                        .buttonStyle(DOSButtonStyle(kind: .primary, expands: true))
+                        .accessibilityIdentifier("welcomeLearn")
+                    Button(viewModel.continuesProgram ? "Continue \(viewModel.documentName)" : "Open the editor") {
+                        viewModel.handleShortcut(.dismissWelcome)
+                    }
+                    .accessibilityIdentifier("welcomeDismiss")
+                    Button("Watch TORUS.BAS") { viewModel.playSample("TORUS.BAS") }
+                        .accessibilityIdentifier("welcomeDemo")
+                    Button("Browse sample programs") {
+                        viewModel.handleShortcut(.openSamples)
+                    }
+                    .accessibilityIdentifier("welcomeSamples")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DOSButtonStyle(expands: true))
+                .padding(.top, 14)
 
-                Button(action: onEscape) {
-                    Text(compactLayout
-                         ? "Continue to Editor"
-                         : "< Press ESC to clear this dialog box >")
-                        .font(QBTheme.dialogFont)
+                if !compactLayout {
+                    Text("Enter=Learn   Esc=Editor")
+                        .font(QBTheme.monoSmall)
+                        .foregroundStyle(QBTheme.dialogText.opacity(0.75))
+                        .padding(.top, 8)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("welcomeDismiss")
             }
+            .font(QBTheme.dialogFont)
             .multilineTextAlignment(.center)
             .foregroundStyle(QBTheme.dialogText)
-            .padding(.horizontal, compactLayout ? 16 : 28)
-            .padding(.vertical, compactLayout ? 16 : 20)
+            .padding(compactLayout ? 18 : 28)
             .background(QBTheme.dialogBackground)
-            .overlay(
-                Rectangle()
-                    .stroke(QBTheme.dialogBorder, lineWidth: 2)
-            )
+            .overlay(Rectangle().strokeBorder(QBTheme.dialogBorder, lineWidth: 1).padding(5))
+            .overlay(Rectangle().strokeBorder(QBTheme.dialogBorder, lineWidth: 1))
+            .background(Color.black.opacity(0.6).offset(x: 8, y: 8))
             .frame(maxWidth: LayoutMetrics.welcomeMaxWidth(compact: compactLayout))
-            .padding(.horizontal, compactLayout ? 12 : 0)
-
-            Spacer()
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .containerRelativeFrame(.vertical, alignment: .center) { height, _ in height }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollBounceBehavior(.basedOnSize)
         .background(QBTheme.background)
     }
 }
