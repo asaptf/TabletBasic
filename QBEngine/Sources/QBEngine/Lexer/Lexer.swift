@@ -6,6 +6,8 @@ public struct Lexer: Sendable {
         "hex", "oct", "space", "ltrim", "rtrim", "date", "time", "inkey",
         "input"
     ]
+    /// iOS turns straight quotes into these while you type, and so do chat apps and web pages.
+    private static let curlyQuotes: Set<Character> = ["\u{201C}", "\u{201D}", "\u{201E}"]
     private let source: String
     private let chars: [Character]
     private var index: Int = 0
@@ -46,12 +48,12 @@ public struct Lexer: Sendable {
             return Token(kind: .newline, line: startLine, column: startColumn)
         }
 
-        if ch == "'" {
+        if ch == "'" || ch == "\u{2018}" || ch == "\u{2019}" {
             skipComment()
             return nextToken()
         }
 
-        if ch == "\"" {
+        if ch == "\"" || Self.curlyQuotes.contains(ch) {
             return readString(startLine: startLine, startColumn: startColumn)
         }
 
@@ -149,10 +151,15 @@ public struct Lexer: Sendable {
     }
 
     private mutating func readString(startLine: Int, startColumn: Int) -> Token {
+        let isCurly = Self.curlyQuotes.contains(chars[index])
         advance()
         var value = ""
         while index < chars.count {
             let ch = chars[index]
+            if isCurly, Self.curlyQuotes.contains(ch) {
+                advance()
+                break
+            }
             if ch == "\"" {
                 if peekNext() == "\"" {
                     advance()

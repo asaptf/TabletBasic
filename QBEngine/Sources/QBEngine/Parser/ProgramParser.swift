@@ -989,8 +989,12 @@ private struct LineParser {
         var prompts: [String] = []
         if case .string(let prompt)? = peek()?.kind {
             advance()
-            prompts.append(prompt)
-            guard match(.semicolon) || match(.comma) else {
+            // A semicolon adds the question mark, a comma leaves the prompt as written.
+            if match(.semicolon) {
+                prompts.append(prompt + "? ")
+            } else if match(.comma) {
+                prompts.append(prompt)
+            } else {
                 throw QBError.syntax("Expected ';' after INPUT prompt")
             }
         }
