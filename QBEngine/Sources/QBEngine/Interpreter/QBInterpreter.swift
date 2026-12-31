@@ -51,6 +51,10 @@ public final class QBInterpreter: @unchecked Sendable {
     }
 
     public func run(_ source: String) async {
+        await run(source, keepsVariables: false)
+    }
+
+    private func run(_ source: String, keepsVariables: Bool) async {
         do {
             lastError = nil
             lastErrorLine = nil
@@ -59,7 +63,11 @@ public final class QBInterpreter: @unchecked Sendable {
                 isRunning = false
                 executor.clearStopRequest()
             }
-            environmentResetForRun()
+            if keepsVariables {
+                executor.resetDebugControlState()
+            } else {
+                environmentResetForRun()
+            }
             let program = try parser.parse(source: source)
             try await executor.execute(program: program)
         } catch QBError.programStopped {
@@ -73,6 +81,7 @@ public final class QBInterpreter: @unchecked Sendable {
         }
     }
 
+    /// Runs one line and keeps the variables of the last program, so `? TOTAL` can inspect them.
     public func runImmediate(_ source: String) async {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized: String
@@ -83,7 +92,7 @@ public final class QBInterpreter: @unchecked Sendable {
             normalized = trimmed
         }
         let wrapped = "10 \(normalized)\n20 END\n"
-        await run(wrapped)
+        await run(wrapped, keepsVariables: true)
     }
 
     public func stop() {
