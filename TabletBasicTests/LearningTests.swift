@@ -60,10 +60,12 @@ final class LearningTests: XCTestCase {
     }
 
     func testRightResultWithoutTheTopicIsNotEnough() async throws {
-        let source = "PRINT 5: PRINT 4: PRINT 3: PRINT 2: PRINT 1\nPRINT \"Liftoff!\" ' FOR"
-        let result = await ExerciseChecker.check(source, for: try lesson("05-for").exercise)
-        XCTAssertFalse(result.passed)
-        XCTAssertTrue(result.message.contains("FOR"), result.message)
+        for comment in ["' FOR", "\u{2019} FOR"] {
+            let source = "PRINT 5: PRINT 4: PRINT 3: PRINT 2: PRINT 1\nPRINT \"Liftoff!\" \(comment)"
+            let result = await ExerciseChecker.check(source, for: try lesson("05-for").exercise)
+            XCTAssertFalse(result.passed)
+            XCTAssertTrue(result.message.contains("FOR"), result.message)
+        }
     }
 
     func testEndlessLoopAndEndlessInputAreReported() async throws {
@@ -192,6 +194,51 @@ final class LearningTests: XCTestCase {
         XCTAssertTrue(BasicSyntaxHighlighter.capitalizingKeywords(in: source, line: 2).contains("FOR i = 1 TO 3"))
         XCTAssertTrue(BasicSyntaxHighlighter.capitalizingKeywords(in: source, line: 3).hasSuffix("REM for me"))
         XCTAssertEqual(BasicSyntaxHighlighter.capitalizingKeywords(in: source, line: 9), source)
+    }
+
+    func testCapitalsLeaveTheProgramsOwnWordsAlone() {
+        for line in ["PRINT \u{201C}if then\u{201D}", "DATA red, green, next", "PRINT \"a \"\"for\"\" b\"", "X = 1 \u{2019} for me"] {
+            XCTAssertEqual(BasicSyntaxHighlighter.capitalizingKeywords(in: line, line: 1), line)
+        }
+    }
+
+    @MainActor
+    func testEditingASolvedAnswerAllowsAnotherCheck() async throws {
+        let viewModel = IDEViewModel(progress: LessonProgressStore(defaults: defaults))
+        let hello = try lesson("01-hello")
+        viewModel.startExercise(hello)
+        viewModel.sourceCode = hello.exercise.solution
+        await viewModel.checkExercise()
+        XCTAssertEqual(viewModel.exerciseResult?.passed, true)
+
+        viewModel.sourceCode += "\nPRINT 1"
+        XCTAssertNil(viewModel.exerciseResult)
+        XCTAssertTrue(viewModel.solvedIDs.contains(hello.id))
+    }
+
+    @MainActor
+    func testReopeningTheOpenExerciseKeepsTheLatestEdits() throws {
+        let viewModel = IDEViewModel(progress: LessonProgressStore(defaults: defaults))
+        let hello = try lesson("01-hello")
+        viewModel.startExercise(hello)
+        viewModel.sourceCode = "PRINT \"just typed\""
+        viewModel.startExercise(hello)
+        XCTAssertEqual(viewModel.sourceCode, "PRINT \"just typed\"")
+    }
+
+    @MainActor
+    func testBareSleepOffersKeysToTap() async throws {
+        let viewModel = IDEViewModel(progress: LessonProgressStore(defaults: defaults))
+        viewModel.sourceCode = "SLEEP\nPRINT \"Done\""
+        viewModel.runProgram()
+        for _ in 0..<100 where !viewModel.readsKeys { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(viewModel.readsKeys)
+        XCTAssertEqual(viewModel.statusMessage, "Press a key to continue")
+
+        viewModel.injectKey(" ")
+        for _ in 0..<100 where viewModel.isRunning { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(viewModel.outputText, "Done\n")
+        XCTAssertEqual(viewModel.statusMessage, "Ready")
     }
 
     func testNewLineKeepsIndentation() {

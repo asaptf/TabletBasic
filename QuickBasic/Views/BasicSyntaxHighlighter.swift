@@ -89,33 +89,27 @@ enum BasicSyntaxHighlighter {
 
     private static func capitalizingKeywords(in line: String) -> String {
         var result = ""
-        var word = ""
-        var isQuoted = false
-
-        func finishWord() -> Bool {
-            defer { word = "" }
-            guard Keyword.lookup[word.lowercased()] != nil else {
-                result += word
-                return false
-            }
-            result += word.uppercased()
-            return word.lowercased() == "rem"
-        }
-
-        for index in line.indices {
+        var index = line.startIndex
+        while index < line.endIndex {
             let character = line[index]
-            if !isQuoted, character.isLetter || character.isNumber || character == "_" {
-                word.append(character)
-                continue
+            if Lexer.startsComment(character) { break }
+            var next = line.index(after: index)
+            if Lexer.startsString(character) {
+                next = Lexer.endOfString(in: line, from: index)
+                result += line[index..<next]
+            } else if character.isLetter || character.isNumber || character == "_" {
+                next = line[index...].firstIndex { !($0.isLetter || $0.isNumber || $0 == "_") } ?? line.endIndex
+                let word = line[index..<next]
+                let keyword = Keyword.lookup[word.lowercased()]
+                result += keyword == nil ? String(word) : word.uppercased()
+                // What follows is a remark or the program's own words.
+                if keyword == .rem || keyword == .data { index = next; break }
+            } else {
+                result.append(character)
             }
-            if finishWord() || (character == "'" && !isQuoted) {
-                return result + line[index...]
-            }
-            if character == "\"" { isQuoted.toggle() }
-            result.append(character)
+            index = next
         }
-        _ = finishWord()
-        return result
+        return result + line[index...]
     }
 
     private static func highlightLine(
@@ -145,25 +139,13 @@ enum BasicSyntaxHighlighter {
         while index < line.endIndex {
             let character = line[index]
 
-            if character == "'" {
+            if Lexer.startsComment(character) {
                 append(String(line[index...]), color: colors.comment)
                 return
             }
 
-            if character == "\"" {
-                var end = line.index(after: index)
-                while end < line.endIndex {
-                    if line[end] == "\"" {
-                        let next = line.index(after: end)
-                        if next < line.endIndex, line[next] == "\"" {
-                            end = line.index(after: next)
-                            continue
-                        }
-                        end = line.index(after: end)
-                        break
-                    }
-                    end = line.index(after: end)
-                }
+            if Lexer.startsString(character) {
+                let end = Lexer.endOfString(in: line, from: index)
                 append(String(line[index..<end]), color: colors.string)
                 index = end
                 onlyWhitespaceSoFar = false

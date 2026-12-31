@@ -45,7 +45,7 @@ final class IDEViewModel: ObservableObject {
     @Published var stepMode: Bool = false
     @Published var isOutputExpanded: Bool = false
     @Published var isEditingSource: Bool = false
-    /// The running program reads INKEY$, so the output shows keys to tap.
+    /// The running program reads INKEY$ or waits in SLEEP, so the output shows keys to tap.
     @Published private(set) var readsKeys: Bool = false
     @Published private(set) var pausedLine: Int?
 
@@ -150,6 +150,7 @@ final class IDEViewModel: ObservableObject {
                 while isRunning && !Task.isCancelled {
                     refreshLiveOutput()
                     if isPaused != interpreter.isPaused { isPaused = interpreter.isPaused }
+                    showKeyPrompt(interpreter.executor.isWaitingForKey)
                     if isPaused {
                         let line = interpreter.currentSourceLine
                         if pausedLine != line {
@@ -167,6 +168,7 @@ final class IDEViewModel: ObservableObject {
             }
             await interpreter.run(preparedSource)
             poll.cancel()
+            showKeyPrompt(false)
             isPaused = false
             pausedLine = nil
             watchValues = interpreter.watchSnapshot()
@@ -176,6 +178,17 @@ final class IDEViewModel: ObservableObject {
             }
         }
     }
+
+    private func showKeyPrompt(_ isWaiting: Bool) {
+        if isWaiting {
+            if !readsKeys { readsKeys = true }
+            if statusMessage.isEmpty { statusMessage = Self.keyPrompt }
+        } else if statusMessage == Self.keyPrompt {
+            statusMessage = ""
+        }
+    }
+
+    private static let keyPrompt = "Press a key to continue"
 
     func stopProgram() {
         interpreter.stop()
@@ -429,6 +442,8 @@ final class IDEViewModel: ObservableObject {
     }
 
     func startExercise(_ lesson: Lesson) {
+        // It may be the open one, with edits newer than the last autosave.
+        saveDraftOfActiveExercise()
         openProgram(
             named: lesson.exerciseFilename,
             source: progress.draft(for: lesson.id) ?? lesson.exercise.starter,
@@ -764,6 +779,10 @@ final class IDEViewModel: ObservableObject {
     private func recordEdit(from oldValue: String) {
         findCursor = nil
         guard oldValue != sourceCode else { return }
+        // The verdict was about the old answer. Keywords turning into capitals change nothing.
+        if exerciseResult != nil, oldValue.caseInsensitiveCompare(sourceCode) != .orderedSame {
+            exerciseResult = nil
+        }
         scheduleAutosave()
         guard !isApplyingHistory else { return }
         undoStack.append(oldValue)
