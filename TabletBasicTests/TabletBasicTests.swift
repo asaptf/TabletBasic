@@ -474,7 +474,8 @@ final class TabletBasicTests: XCTestCase {
             viewModel.skipsPauses = true
             viewModel.loadSampleProgram(program)
             viewModel.runProgram()
-            for _ in 0..<50 {
+            // TORUS.BAS needs more than 5 seconds in a debug build on a CI machine.
+            for _ in 0..<300 {
                 if !viewModel.isRunning { break }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
