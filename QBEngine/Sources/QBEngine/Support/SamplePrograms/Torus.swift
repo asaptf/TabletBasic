@@ -24,7 +24,7 @@ extension GraphicsPrograms {
         CONST TILT = 1.05      ' how far the ring leans toward you
         CONST TURN = .45       ' how far the ring leans sideways
         CONST BANDS = 3        ' rainbow repeats around the ring
-        CONST FRAMES = 240     ' animation length (press Q to stop)
+        CONST FRAMES = 600     ' animation length (press Q to stop)
 
         CONST PI = 3.141593
         CONST HUES = 36        ' rainbow steps

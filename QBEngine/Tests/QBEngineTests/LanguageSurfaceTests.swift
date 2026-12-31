@@ -17,7 +17,7 @@ final class LanguageSurfaceTests: XCTestCase {
         )
 
         XCTAssertNil(result.error, result.error ?? "")
-        let lines = result.output.split(whereSeparator: \.isNewline).map(String.init)
+        let lines = result.output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         XCTAssertTrue(lines.contains("FF"), result.output)
         XCTAssertTrue(lines.contains("A"), result.output)
         XCTAssertTrue(lines.contains("65"), result.output)
@@ -128,7 +128,7 @@ final class LanguageSurfaceTests: XCTestCase {
             """
         )
         XCTAssertNil(untilResult.error, untilResult.error ?? "")
-        XCTAssertTrue(untilResult.output.contains("until3"), untilResult.output)
+        XCTAssertTrue(untilResult.output.contains("until 3"), untilResult.output)
 
         let whileResult = await run(
             """
@@ -140,7 +140,7 @@ final class LanguageSurfaceTests: XCTestCase {
             """
         )
         XCTAssertNil(whileResult.error, whileResult.error ?? "")
-        XCTAssertTrue(whileResult.output.contains("while2"), whileResult.output)
+        XCTAssertTrue(whileResult.output.contains("while 2"), whileResult.output)
     }
 
     func testInkeyReadsInjectedKeysFromShippedKeySource() async {

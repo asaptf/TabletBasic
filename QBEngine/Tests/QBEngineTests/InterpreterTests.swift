@@ -137,8 +137,8 @@ final class InterpreterTests: XCTestCase {
         """)
 
         XCTAssertNil(interpreter.lastError, interpreter.lastError ?? "")
-        XCTAssertTrue(output.buffer.contains("Try1:4"), output.buffer)
-        XCTAssertTrue(output.buffer.contains("Found it on try1"), output.buffer)
+        XCTAssertTrue(output.buffer.contains("Try 1 : 4"), output.buffer)
+        XCTAssertTrue(output.buffer.contains("Found it on try 1"), output.buffer)
     }
 
     func testLoopWhileBottomTested() async {

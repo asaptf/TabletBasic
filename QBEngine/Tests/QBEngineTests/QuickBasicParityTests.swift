@@ -68,7 +68,7 @@ final class QuickBasicParityTests: XCTestCase {
         XCTAssertTrue(result.output.contains("3"))
         XCTAssertTrue(result.output.contains("OK"))
         // LBOUND with OPTION BASE 1 → 1; UBOUND → 5
-        let lines = result.output.split(separator: "\n").map(String.init)
+        let lines = result.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         XCTAssertTrue(lines.contains("1"))
         XCTAssertTrue(lines.contains("5"))
     }

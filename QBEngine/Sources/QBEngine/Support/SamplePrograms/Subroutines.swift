@@ -128,7 +128,7 @@ enum SubroutinesPrograms {
             title: "SUB and FUNCTION",
             category: .subroutines,
             description: "Modern procedures with CALL and function return values.",
-            smokeTestMarker: "Sum is15",
+            smokeTestMarker: "Sum is 15",
             code: """
             ' SUBFUNC.BAS - SUB and FUNCTION
             CALL ShowMsg("TabletBasic")
@@ -137,7 +137,7 @@ enum SubroutinesPrograms {
             END
 
             SUB ShowMsg (TEXT$)
-                PRINT "Hello from"; TEXT$
+                PRINT "Hello from "; TEXT$
             END SUB
 
             FUNCTION Sum% (A%, B%)
