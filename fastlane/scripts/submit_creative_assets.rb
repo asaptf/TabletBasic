@@ -2,13 +2,22 @@
 # Submit marketing artwork separately, without canceling the app version review.
 require 'spaceship'
 require 'json'
+# Images and videos are separate resources in the API: appAssetLibraryImages, appAssetLibraryVideos.
+def media(asset)
+  asset['filename'].end_with?('.mp4') ? 'Video' : 'Image'
+end
+
+def resource(asset)
+  "appAssetLibrary#{media(asset)}s"
+end
+
 root = File.expand_path('../..', __dir__)
 path = File.join(root, 'fastlane/creative/upload-state.json')
 state = JSON.parse(File.read(path))
 Spaceship::ConnectAPI.login(ENV.fetch('FASTLANE_APPLE_ID'), nil, use_portal: false, tunes_team_id: ENV['FASTLANE_ITC_TEAM_ID'])
 c = Spaceship::ConnectAPI.client.tunes_request_client
 state['assets'].each do |key, asset|
-  attrs = c.get("v1/appAssetLibraryImages/#{asset['id']}").body.fetch('data').fetch('attributes')
+  attrs = c.get("v1/#{resource(asset)}/#{asset['id']}").body.fetch('data').fetch('attributes')
   asset['state'] = attrs['state']; asset['spec_id'] = attrs['specId']
   puts "#{key}: #{attrs['state']}"
   unless %w[PREPARE_FOR_SUBMISSION READY_FOR_REVIEW WAITING_FOR_REVIEW IN_REVIEW ACCEPTED APPROVED].include?(attrs['state'])
@@ -30,7 +39,7 @@ if submission.dig('attributes', 'state') == 'READY_FOR_REVIEW'
     next if asset['review_item_id']
     data = c.post('v1/reviewSubmissionItems', { data: { type: 'reviewSubmissionItems', relationships: {
       reviewSubmission: { data: { type: 'reviewSubmissions', id: id } },
-      appAssetLibraryImage: { data: { type: 'appAssetLibraryImages', id: asset.fetch('id') } }
+      "appAssetLibrary#{media(asset)}" => { data: { type: resource(asset), id: asset.fetch('id') } }
     } } }, tries: 1).body.fetch('data')
     asset['review_item_id'] = data.fetch('id')
     File.write(path, JSON.pretty_generate(state) + "\n")
