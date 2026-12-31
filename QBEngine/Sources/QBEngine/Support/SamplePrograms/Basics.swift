@@ -29,7 +29,7 @@ enum BasicsPrograms {
             NAME$ = "TabletBasic"
             VERSION! = 4.5
             YEAR% = 1988
-            PRINT "Language:"; NAME$
+            PRINT "Language: "; NAME$
             PRINT "Version:"; VERSION!
             PRINT "Released:"; YEAR%
             """

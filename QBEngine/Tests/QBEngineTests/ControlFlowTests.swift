@@ -55,7 +55,7 @@ final class ControlFlowTests: XCTestCase {
             PRINT I;
           NEXT I
         END SUB
-        """, ["123"])
+        """, ["1  2  3"])
     }
 
     func testLoopInsideBlockIf() async {
@@ -66,11 +66,11 @@ final class ControlFlowTests: XCTestCase {
             PRINT I;
           NEXT I
         END IF
-        """, ["123"])
+        """, ["1  2  3"])
     }
 
     func testLoopOnOneLine() async {
-        await assertOutput("FOR I = 1 TO 3: PRINT I;: NEXT I", ["123"])
+        await assertOutput("FOR I = 1 TO 3: PRINT I;: NEXT I", ["1  2  3"])
     }
 
     func testNestedBlockIfInsideLoopAndElseIf() async {
@@ -99,7 +99,7 @@ final class ControlFlowTests: XCTestCase {
           NEXT I
           PRINT J; I
         NEXT J
-        """, ["12", "22"])
+        """, ["1  2", "2  2"])
     }
 
     func testLoopsThatNeverStart() async {
@@ -122,7 +122,7 @@ final class ControlFlowTests: XCTestCase {
           FOR B = 1 TO 2
             PRINT A * B;
         NEXT B, A
-        """, ["1224"])
+        """, ["1  2  2  4"])
     }
 
     func testLineNumbersDoNotCollideWithPositions() async {
@@ -182,7 +182,7 @@ final class ControlFlowTests: XCTestCase {
         SUB Hide
           X = 100
         END SUB
-        """, ["69"])
+        """, ["6  9"])
     }
 
     func testArrayParametersAndRecordArrays() async {
@@ -201,11 +201,11 @@ final class ControlFlowTests: XCTestCase {
             B(I) = I
           NEXT I
         END SUB
-        """, ["4.5k3"])
+        """, ["4.5 k 3"])
     }
 
     func testTextAndNumberVariablesAreSeparate() async {
-        await assertOutput("N$ = \"x\"\nN = 5\nPRINT N$; N", ["x5"])
+        await assertOutput("N$ = \"x\"\nN = 5\nPRINT N$; N", ["x 5"])
     }
 
     func testBitwiseLogicAndPrecedence() async {
@@ -216,11 +216,11 @@ final class ControlFlowTests: XCTestCase {
         PRINT -2 ^ 2
         PRINT 7 MOD 4 * 2
         PRINT &HFF; 1E3; .5
-        """, ["2", "7", "-6", "-4", "7", "25510000.5"])
+        """, ["2", "7", "-6", "-4", "7", "255  1000  0.5"])
     }
 
     func testWholeNumbersRoundInsteadOfTruncating() async {
-        await assertOutput("A% = 2.7\nPRINT A%\nPRINT 7.6 \\ 2; INT(-2.5); FIX(-2.5)", ["3", "4-3-2"])
+        await assertOutput("A% = 2.7\nPRINT A%\nPRINT 7.6 \\ 2; INT(-2.5); FIX(-2.5)", ["3", "4 -3 -2"])
     }
 
     func testMathErrorsAreReportedInsteadOfCrashing() async {
@@ -240,7 +240,7 @@ final class ControlFlowTests: XCTestCase {
         INPUT X, Y
         PRINT X + Y
         DATA New York, 5, "a, b"
-        """, ["New York5a, b", "? 3, 4", "7"], inputs: ["3, 4"])
+        """, ["New York 5 a, b", "? 3, 4", "7"], inputs: ["3, 4"])
     }
 
     func testHelpfulSyntaxErrorsNameTheEditorLine() async {
@@ -251,6 +251,14 @@ final class ControlFlowTests: XCTestCase {
         await assertError("IF 1 THEN\nPRINT I", contains: "without END IF", atLine: 1)
         await assertError("GOTO Nowhere", contains: "NOWHERE not found", atLine: 1)
         await assertError("A\nSUB A\nEND SUB\nSUB A\nEND SUB", contains: "Duplicate", atLine: 4)
+    }
+
+    func testNumbersArePrintedWithRoomForTheSign() async {
+        let interpreter = QBInterpreter()
+        let output = ConsoleOutputHandler()
+        interpreter.output = output
+        await interpreter.run("PRINT \"Age:\"; 16; \"years\"\nPRINT -5; \"C\"\nPRINT STR$(7); \"!\"")
+        XCTAssertEqual(output.buffer, "Age: 16 years\n-5 C\n 7!\n")
     }
 
     func testStepLimitStopsEndlessLoops() async {
@@ -265,9 +273,9 @@ final class ControlFlowTests: XCTestCase {
         await interpreter.run("TOTAL = 42\nDIM A(3)\nA(2) = 7")
         await interpreter.runImmediate("? TOTAL + A(2)")
         XCTAssertNil(interpreter.lastError)
-        XCTAssertEqual(output.buffer, "49\n")
+        XCTAssertEqual(output.buffer, " 49 \n")
         await interpreter.run("PRINT TOTAL")
-        XCTAssertEqual(output.buffer, "49\n0\n")
+        XCTAssertEqual(output.buffer, " 49 \n 0 \n")
     }
 
     func testBreakpointInsideIfBlock() async {

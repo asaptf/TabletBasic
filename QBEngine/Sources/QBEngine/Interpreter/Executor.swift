@@ -600,7 +600,7 @@ public final class Executor: @unchecked Sendable {
         for item in items {
             switch item {
             case .expression(let expr):
-                line += try await evaluate(expr).asString
+                line += printed(try await evaluate(expr))
                 needNewColumn = false
             case .separator(.semicolon):
                 needNewColumn = true
@@ -1114,6 +1114,12 @@ public final class Executor: @unchecked Sendable {
         default:
             throw QBError.runtime("LBOUND and UBOUND need an array")
         }
+    }
+
+    /// PRINT keeps room for the sign and leaves a space after every number.
+    private func printed(_ value: QBValue) -> String {
+        if case .string(let text) = value { return text }
+        return formatStr(value) + " "
     }
 
     /// STR$ keeps a leading space where a minus sign would be.

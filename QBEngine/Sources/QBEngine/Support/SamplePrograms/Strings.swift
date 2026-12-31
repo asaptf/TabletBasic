@@ -12,9 +12,9 @@ enum StringsPrograms {
             code: """
             ' CHRSTR.BAS - CHR$ and STR$
             CODE% = 65
-            PRINT "ASCII 65 is"; CHR(CODE%)
+            PRINT "ASCII 65 is "; CHR(CODE%)
             N% = 42
-            PRINT "STR gives"; STR(N%)
+            PRINT "STR gives "; STR(N%)
             """
         ),
         SampleProgram(
@@ -28,8 +28,8 @@ enum StringsPrograms {
             ' LENLEFT.BAS - LEN, LEFT$, RIGHT$
             WORD$ = "TabletBasic"
             PRINT "Len=11:"; LEN(WORD$)
-            PRINT "Left:"; LEFT(WORD$, 6)
-            PRINT "Right:"; RIGHT(WORD$, 5)
+            PRINT "Left: "; LEFT(WORD$, 6)
+            PRINT "Right: "; RIGHT(WORD$, 5)
             """
         ),
         SampleProgram(
@@ -94,7 +94,7 @@ enum StringsPrograms {
             FOR I% = LEN(S$) TO 1 STEP -1
                 R$ = R$ + RIGHT(LEFT(S$, I%), 1)
             NEXT I%
-            PRINT "Reversed:"; R$
+            PRINT "Reversed: "; R$
             """
         ),
         SampleProgram(
