@@ -6,6 +6,7 @@ enum SampleProgramTestSupport {
         let interpreter = QBInterpreter()
         let output = ConsoleOutputHandler()
         interpreter.output = output
+        interpreter.executor.isSleepEnabled = false
         let source = BasicSourceNormalizer.normalize(program.code)
         await interpreter.run(source)
         return (interpreter.lastError, output.buffer)
