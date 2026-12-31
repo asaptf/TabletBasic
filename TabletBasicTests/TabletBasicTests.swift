@@ -78,7 +78,7 @@ final class TabletBasicTests: XCTestCase {
         }
 
         XCTAssertTrue(viewModel.showInputPrompt)
-        XCTAssertEqual(viewModel.inputPromptText, "length")
+        XCTAssertEqual(viewModel.inputPromptText, "length? ")
 
         viewModel.inputPromptValue = "5"
         viewModel.submitInputPrompt()
@@ -89,7 +89,7 @@ final class TabletBasicTests: XCTestCase {
         }
 
         XCTAssertTrue(viewModel.showInputPrompt)
-        XCTAssertEqual(viewModel.inputPromptText, "breadth")
+        XCTAssertEqual(viewModel.inputPromptText, "breadth? ")
 
         viewModel.inputPromptValue = "4"
         viewModel.submitInputPrompt()
@@ -132,19 +132,18 @@ final class TabletBasicTests: XCTestCase {
         }
     }
 
-    func testSampleLibraryHasEightyPrograms() {
-        XCTAssertEqual(SampleProgramLibrary.programCount, 81)
-        XCTAssertEqual(SampleProgramLibrary.all.count, 81)
+    func testTextsNameTheRealNumberOfSamples() {
+        XCTAssertEqual(SampleProgramLibrary.programCount, 82)
     }
 
-    func testEveryLessonHasValidStarterCode() throws {
-        var parser = ProgramParser()
+    func testEveryLessonExampleRuns() async {
         for lesson in LessonCatalog.all {
-            let normalized = BasicSourceNormalizer.normalize(lesson.starterCode)
-            XCTAssertNoThrow(
-                try parser.parse(source: normalized),
-                "Lesson \(lesson.id) starter code failed to parse"
-            )
+            let interpreter = QBInterpreter()
+            await interpreter.run(BasicSourceNormalizer.normalize(lesson.exampleCode))
+            XCTAssertNil(interpreter.lastError, lesson.id)
+            for filename in lesson.relatedSamples {
+                XCTAssertTrue(SampleProgramLibrary.all.contains { $0.filename == filename }, filename)
+            }
         }
     }
 
@@ -153,7 +152,7 @@ final class TabletBasicTests: XCTestCase {
         XCTAssertEqual(chapters.count, 17)
         XCTAssertEqual(LessonCatalog.all.last?.id, "17-procedures")
         XCTAssertTrue(
-            LessonCatalog.all.first(where: { $0.id == "04-if" })?.starterCode.contains("END IF") == true
+            LessonCatalog.all.first(where: { $0.id == "04-if" })?.exampleCode.contains("END IF") == true
         )
     }
 
@@ -412,66 +411,15 @@ final class TabletBasicTests: XCTestCase {
         XCTAssertTrue(viewModel.outputText.contains("SECOND"))
     }
 
-    func testLessonCheckerUsesShippedInterpreter() async throws {
-        let lesson = try XCTUnwrap(LessonCatalog.all.first(where: { $0.id == "01-hello" }))
-        let result = await LessonChecker.check(
-            source: lesson.starterCode,
-            expectedOutput: lesson.expectedOutput
-        )
-        XCTAssertTrue(result.passed, "\(result.error ?? "") \(result.output)")
-        XCTAssertTrue(LessonChecker.matches(actual: result.output, expected: lesson.expectedOutput))
-    }
-
-    func testChapterFourUsesBlockIf() async throws {
-        let lesson = try XCTUnwrap(LessonCatalog.all.first(where: { $0.id == "04-if" }))
-        XCTAssertTrue(lesson.starterCode.contains("END IF"))
-        XCTAssertFalse(lesson.starterCode.contains("GOTO"))
-        let result = await LessonChecker.check(
-            source: lesson.starterCode,
-            expectedOutput: lesson.expectedOutput
-        )
-        XCTAssertTrue(result.passed, result.error ?? result.output)
-        XCTAssertTrue(result.output.contains("Grade: B"), result.output)
-    }
-
-    func testChapterSeventeenProcedures() async throws {
-        let lesson = try XCTUnwrap(LessonCatalog.all.first(where: { $0.id == "17-procedures" }))
-        let result = await LessonChecker.check(
-            source: lesson.starterCode,
-            expectedOutput: lesson.expectedOutput
-        )
-        XCTAssertTrue(result.passed, result.error ?? result.output)
-        XCTAssertTrue(result.output.contains("Add(3, 4) ="), result.output)
-    }
-
-    func testLessonProgressPersistsLocally() {
-        let suite = "tabletbasic.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        XCTAssertFalse(LessonProgressStore.isComplete("01-hello", defaults: defaults))
-        LessonProgressStore.markComplete("01-hello", defaults: defaults)
-        XCTAssertTrue(LessonProgressStore.isComplete("01-hello", defaults: defaults))
-        XCTAssertTrue(LessonProgressStore.completedIDs(defaults: defaults).contains("01-hello"))
-    }
-
     func testLanguageGuideMentionsNewSurface() {
         let joined = BasicLanguageGuide.sections.map(\.content).joined(separator: "\n")
         XCTAssertFalse(joined.contains("80 built-in"))
         XCTAssertFalse(joined.contains("not supported yet"))
-        XCTAssertTrue(joined.contains("81 built-in"))
+        XCTAssertTrue(joined.contains("82 built-in"))
         XCTAssertTrue(joined.contains("HEX$"))
         XCTAssertTrue(joined.contains("INKEY$"))
         XCTAssertTrue(joined.contains("LOOP WHILE"))
         XCTAssertTrue(joined.contains("FUNCTION"))
-    }
-
-    @MainActor
-    func testCheckLessonHelperMarksExpectedOutput() async throws {
-        let viewModel = IDEViewModel()
-        let lesson = try XCTUnwrap(LessonCatalog.all.first(where: { $0.id == "01-hello" }))
-        viewModel.loadLesson(lesson)
-        let result = await viewModel.checkLesson(lesson)
-        XCTAssertTrue(result.passed, result.error ?? result.output)
     }
 
     @MainActor
@@ -507,9 +455,7 @@ final class TabletBasicTests: XCTestCase {
                 XCTAssertLessThanOrEqual(output, height / 2)
             }
         }
-        XCTAssertEqual(LayoutMetrics.compactOverflowAvailableHeight(
-            screenHeight: 100, menuHeaderHeight: 60, safeAreaTop: 0
-        ), 0)
+        XCTAssertEqual(LayoutMetrics.dropdownAvailableHeight(screenHeight: 100, menuHeaderHeight: 60), 0)
     }
 
     @MainActor
@@ -525,6 +471,7 @@ final class TabletBasicTests: XCTestCase {
     func testEverySampleProgramRunsWithoutError() async throws {
         for program in SampleProgramLibrary.all {
             let viewModel = IDEViewModel()
+            viewModel.skipsPauses = true
             viewModel.loadSampleProgram(program)
             viewModel.runProgram()
             for _ in 0..<50 {

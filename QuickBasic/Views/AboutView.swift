@@ -40,7 +40,7 @@ struct AboutView: View {
                 .multilineTextAlignment(.center)
 
             Button("OK") { dismiss() }
-                .font(QBTheme.dialogFont)
+                .buttonStyle(DOSButtonStyle())
                 .padding(.top, 8)
                 .accessibilityIdentifier("aboutDismiss")
         }

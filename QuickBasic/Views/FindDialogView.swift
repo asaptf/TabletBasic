@@ -17,6 +17,8 @@ struct FindDialogView: View {
                     .font(QBTheme.dialogFont)
 
                 TextField("", text: $viewModel.findQuery)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
                     .font(QBTheme.dialogFont)
                     .foregroundStyle(QBTheme.dialogText)
                     .textFieldStyle(.plain)
@@ -41,8 +43,7 @@ struct FindDialogView: View {
                         viewModel.showFindDialog = false
                     }
                 }
-                .font(QBTheme.dialogFont)
-                .buttonStyle(.plain)
+                .buttonStyle(DOSButtonStyle())
             }
             .foregroundStyle(QBTheme.dialogText)
             .padding(18)
@@ -71,6 +72,8 @@ struct GoToLineDialogView: View {
                     .font(QBTheme.dialogFont)
 
                 TextField("", text: $viewModel.goToLineText)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
                     .font(QBTheme.dialogFont)
                     .foregroundStyle(QBTheme.dialogText)
                     .textFieldStyle(.plain)
@@ -90,8 +93,7 @@ struct GoToLineDialogView: View {
                         viewModel.showGoToLineDialog = false
                     }
                 }
-                .font(QBTheme.dialogFont)
-                .buttonStyle(.plain)
+                .buttonStyle(DOSButtonStyle())
             }
             .foregroundStyle(QBTheme.dialogText)
             .padding(18)

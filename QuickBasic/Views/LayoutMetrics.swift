@@ -1,10 +1,18 @@
 import SwiftUI
 
 enum LayoutMetrics {
-    static func outputPaneHeight(totalHeight: CGFloat, hasGraphics: Bool) -> CGFloat {
+    static let splitBarHeight: CGFloat = 32
+    /// Below this height, usually because of the iPhone keyboard, typing gets all the room.
+    static let fullLayoutMinimumHeight: CGFloat = 600
+
+    /// - Parameter fraction: The share the user picked, or a negative number for the automatic size.
+    ///   Output that shows nothing yet leaves the room to the editor.
+    static func outputPaneHeight(totalHeight: CGFloat, hasGraphics: Bool, isEmpty: Bool = false, fraction: Double = -1) -> CGFloat {
         let available = max(0, totalHeight)
-        let fraction: CGFloat = hasGraphics ? 0.42 : 0.32
-        return min(available * 0.5, max(80, available * fraction))
+        if fraction >= 0 { return available * min(fraction, 1) }
+        if isEmpty { return min(available * 0.5, 80) }
+        let automatic: CGFloat = hasGraphics ? 0.5 : 0.32
+        return min(available * 0.5, max(80, available * automatic))
     }
 
     static func isCompact(_ sizeClass: UserInterfaceSizeClass?) -> Bool {
@@ -19,42 +27,16 @@ enum LayoutMetrics {
         compact ? 340 : 520
     }
 
-    static func outputTextMaxHeight(compact: Bool, totalHeight: CGFloat, hasGraphics: Bool) -> CGFloat {
-        guard hasGraphics else { return .infinity }
-        if compact {
-            return max(96, totalHeight * 0.38)
-        }
-        return 120
+    /// Next to a picture the text keeps a few lines and the picture gets the rest.
+    static func outputTextMaxHeight(totalHeight: CGFloat, hasGraphics: Bool) -> CGFloat {
+        hasGraphics ? min(72, totalHeight * 0.3) : .infinity
     }
 
-    static func graphicsMaxHeight(compact: Bool, totalHeight: CGFloat, hasGraphics: Bool) -> CGFloat? {
-        guard hasGraphics else { return nil }
-        if compact {
-            return max(140, totalHeight * 0.52)
-        }
-        return nil
-    }
+    static let menuItemHeight: CGFloat = 36
+    private static let bottomBarsHeight: CGFloat = 88
 
-    static let compactMenuSectionHeaderHeight: CGFloat = 22
-    static let compactMenuItemRowHeight: CGFloat = 23
-    static let compactMenuSeparatorHeight: CGFloat = 7
-    static let compactBottomChromeHeight: CGFloat = 88
-
-    static func compactOverflowContentHeight(
-        sectionCount: Int,
-        itemCount: Int,
-        separatorCount: Int
-    ) -> CGFloat {
-        CGFloat(sectionCount) * compactMenuSectionHeaderHeight
-            + CGFloat(itemCount) * compactMenuItemRowHeight
-            + CGFloat(separatorCount) * compactMenuSeparatorHeight
-    }
-
-    static func compactOverflowAvailableHeight(
-        screenHeight: CGFloat,
-        menuHeaderHeight: CGFloat,
-        safeAreaTop: CGFloat
-    ) -> CGFloat {
-        max(0, screenHeight - safeAreaTop - menuHeaderHeight - compactBottomChromeHeight)
+    /// Longer menus than this scroll, so they never cover the bars at the bottom.
+    static func dropdownAvailableHeight(screenHeight: CGFloat, menuHeaderHeight: CGFloat) -> CGFloat {
+        max(0, screenHeight - menuHeaderHeight - bottomBarsHeight)
     }
 }

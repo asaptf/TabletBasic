@@ -1,55 +1,49 @@
 import SwiftUI
 import QBEngine
 
+/// One frame of the graphics screen, ready to draw.
+struct ScreenPicture {
+    let image: CGImage
+    let displayAspect: Double
+
+    init?(_ snapshot: ScreenSnapshot) {
+        guard let image = snapshot.makeImage() else { return nil }
+        self.image = image
+        displayAspect = snapshot.displayAspect
+    }
+}
+
+/// The graphics screen, scaled with hard pixel edges.
 struct GraphicsCanvasView: View {
-    let screen: ScreenBuffer
-    let revision: Int
+    let picture: ScreenPicture
 
     var body: some View {
-        Canvas { context, size in
-            let scaleX = size.width / CGFloat(screen.width)
-            let scaleY = size.height / CGFloat(screen.height)
-            let scale = min(scaleX, scaleY)
+        Image(decorative: picture.image, scale: 1)
+            .interpolation(.none)
+            .resizable()
+            .aspectRatio(picture.displayAspect, contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement()
+            .accessibilityLabel("Graphics screen")
+            .accessibilityIdentifier("graphicsScreen")
+    }
+}
 
-            let drawWidth = CGFloat(screen.width) * scale
-            let drawHeight = CGFloat(screen.height) * scale
-            let offsetX = (size.width - drawWidth) / 2
-            let offsetY = (size.height - drawHeight) / 2
-
-            context.fill(
-                Path(CGRect(x: offsetX, y: offsetY, width: drawWidth, height: drawHeight)),
-                with: .color(.black)
-            )
-
-            for y in 0..<screen.height {
-                for x in 0..<screen.width {
-                    let index = y * screen.width + x
-                    guard index < screen.pixels.count else { continue }
-                    let color = screen.pixels[index]
-                    let rect = CGRect(
-                        x: offsetX + CGFloat(x) * scale,
-                        y: offsetY + CGFloat(y) * scale,
-                        width: max(1, scale),
-                        height: max(1, scale)
-                    )
-                    context.fill(
-                        Path(rect),
-                        with: .color(Color(
-                            red: Double(color.red) / 255,
-                            green: Double(color.green) / 255,
-                            blue: Double(color.blue) / 255
-                        ))
-                    )
-                }
-            }
-        }
-        .aspectRatio(CGFloat(screen.width) / CGFloat(screen.height), contentMode: .fit)
-        .frame(maxWidth: .infinity)
-        .background(Color.black)
-        .overlay(
-            RoundedRectangle(cornerRadius: 2)
-                .stroke(QBTheme.menuText.opacity(0.4), lineWidth: 1)
+private extension ScreenSnapshot {
+    func makeImage() -> CGImage? {
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
         )
-        .id(revision)
     }
 }

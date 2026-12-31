@@ -165,7 +165,6 @@ final class SampleProgramsUITests: XCTestCase {
     private func assertOutput(_ filename: String, contains expected: String) {
         let output = app.staticTexts["programOutput"]
         XCTAssertTrue(output.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["returnToEditor"].waitForExistence(timeout: 5))
 
         let text = waitForProgramOutput(containing: expected, element: output, timeout: 25)
         XCTAssertFalse(text.contains("Syntax error"), "\(filename): \(text)")

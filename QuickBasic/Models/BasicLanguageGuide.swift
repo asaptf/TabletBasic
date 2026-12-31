@@ -13,7 +13,7 @@ enum BasicLanguageGuide {
             title: "Getting Started",
             content: """
             TabletBasic is a retro BASIC learning environment for iPhone, iPad, and Mac. \
-            Type a program in the editor, press F5 to run it, and read the output in the \
+            Type a program in the editor, tap Run (or press F5), and read the output in the \
             panel below. Use Help > Learning Guide for 17 step-by-step chapters.
 
             A minimal program:
@@ -29,8 +29,13 @@ enum BasicLanguageGuide {
             content: """
             F1          Open this help screen
             F5          Run the current program (same as Run > Start)
-            Enter       Run program, or execute immediate-mode input
-            Esc         Cancel output view / clear immediate line
+            F6          Show the output full screen, or go back
+            F8, F9      Step one line, set a breakpoint
+            Esc         Stop the program / return to the editor
+
+            Tap a line number to set a breakpoint. Drag the OUTPUT bar to resize \
+            the output; double-tap it for the automatic size.
+            Keywords turn to capitals when you leave a line, as in QuickBASIC.
 
             The editor uses a monospaced font with syntax highlighting for keywords, \
             strings, numbers, and comments. On iPad and Mac you can use a hardware keyboard; \
@@ -40,6 +45,7 @@ enum BasicLanguageGuide {
             expression without a full program — useful for quick experiments:
               ? 2 + 2
               PRINT SQR(144)
+              ? TOTAL              ' a variable of the program that ran last
             """
         ),
         Section(
@@ -72,7 +78,7 @@ enum BasicLanguageGuide {
             title: "Statements",
             content: """
             Output and input:
-              PRINT "Hello"; NAME$
+              PRINT "Hello "; NAME$
               PRINT A, B          ' comma advances to next print zone
               INPUT "Name"; N$    ' shows a prompt dialog while the program runs
 
@@ -189,6 +195,10 @@ enum BasicLanguageGuide {
             Line numbers are optional but traditional for GOSUB targets. \
             Always place END before subroutine code so execution does not fall through.
 
+            Variables inside a SUB or FUNCTION are its own. Share one with the \
+            whole program like this:
+              DIM SHARED TOTAL
+
             Named procedures:
               CALL Hello("World")
               SUM% = Add%(3, 4)
@@ -223,9 +233,21 @@ enum BasicLanguageGuide {
               ITEMS$(1) = "First"
               PRINT ITEMS$(1)
 
-            Multi-dimensional arrays (use explicit lower/upper bounds per dimension):
-              DIM GRID%(1, 3, 1, 3)
+            Arrays start at 0: DIM ITEMS$(5) has six places, 0 to 5.
+            Choose another first index with TO:
+              DIM YEARS(2020 TO 2030)
+
+            Tables with rows and columns:
+              DIM GRID%(3, 3)
               GRID%(2, 2) = 99
+
+            Records keep different values together:
+              TYPE Player
+                  NICK AS STRING
+                  SCORE AS INTEGER
+              END TYPE
+              DIM TEAM(5) AS Player
+              TEAM(1).SCORE = 100
             """
         ),
         Section(
@@ -282,7 +304,8 @@ enum BasicLanguageGuide {
             id: "graphics",
             title: "Graphics",
             content: """
-            SCREEN 13 selects 320×200, 256-color graphics mode.
+            SCREEN 13 selects 320×200, 256-color graphics mode. SCREEN 7, 8, 9 and 12 \
+            are available too; SCREEN 12 is the sharpest with 640×480 in 16 colors.
 
               SCREEN 13
               CLS
@@ -297,13 +320,18 @@ enum BasicLanguageGuide {
               PUT (100, 100), SPR
               PSET (50, 50), 15
               PRESET (50, 50)                   ' erase pixel
+              CIRCLE (160, 100), 50, 4, 0, 1.57 ' an arc, angles in radians
+              PALETTE 4, 63                     ' mix a new color 4
+              WINDOW (-1, -1)-(1, 1)            ' use your own coordinates
               LOCATE 1, 1: PRINT "Text"
               CONST PI = 3.14159
               OPTION BASE 0
               K$ = INKEY$
 
             Coordinates: (x, y) with origin top-left.
-            Colors are palette indices 0–255 (mode 13 uses 0–15 prominently).
+            Colors are palette indices 0–255; 0–15 are the classic ones. PALETTE mixes \
+            red, green and blue from 0 to 63: 65536 * BLUE + 256 * GREEN + RED. \
+            TORUS.BAS uses it to animate a picture without redrawing it.
 
             Combine loops with graphics for patterns — see the Learning Guide \
             chapters on Graphics Basics and Graphics Patterns.
@@ -333,10 +361,10 @@ enum BasicLanguageGuide {
             title: "Tips",
             content: """
             • Start with Help > Learning Guide — 17 chapters cover the full language.
-            • Open File > Open Sample Program for 81 built-in demos to study and modify.
+            • Open File > Open Sample Program for 82 built-in demos to study and modify.
             • Use ' comments to explain your code; future-you will thank present-you.
             • Run often. Small steps make debugging easier than big rewrites.
-            • In PRINT, semicolon (;) stays on the line; comma (,) jumps to the next zone.
+            • In PRINT, semicolon (;) stays on the line; comma (,) jumps to the next zone. Numbers print with a space on each side.
             • Save your work with File > Save or Save As to Files / iCloud.
             • Graphics programs still PRINT text — check both the text and graphics panels.
             • TabletBasic aims for QuickBASIC 4.5 educational compatibility \

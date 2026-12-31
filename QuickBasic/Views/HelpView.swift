@@ -9,18 +9,24 @@ struct HelpView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     helpSection("Keys", """
                     F1          Display this help
-                    F5          Start program
-                    Enter       Execute (run or immediate)
-                    Esc         Cancel / return to editor
+                    F5          Start program, or continue after a pause
+                    F6          Output full screen on and off
+                    F8          Run one line at a time
+                    F9          Set or clear a breakpoint
+                    Esc         Stop / return to editor
+                    ⌘Z  ⇧⌘Z    Undo, redo
+                    ⌘F  ⌘G     Find, find next
                     """)
 
                     helpSection("Menus", """
                     File > Open...               Open .bas from Files / iCloud
                     File > Save / Save As...     Save to Files / iCloud
-                    File > Open Sample Program   81 built-in demos
+                    File > Open Sample Program   82 built-in demos
                     Run > Start / Stop           Run or halt the current program
+                    File > Restore Previous      Bring back unsaved code you replaced
                     Edit > Find / Go to Line     Search source and jump
-                    Help > Learning Guide        17 step-by-step chapters
+                    View > Larger / Smaller Text Change the editor text size
+                    Help > Learning Guide        17 chapters with exercises
                     Help > About                 Author and app info
                     """)
 

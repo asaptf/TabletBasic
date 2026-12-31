@@ -8,20 +8,13 @@ struct ProgramLibraryView: View {
     @State private var selectedProgram: SampleProgram?
     @State private var searchText = ""
 
-    private var isUITesting: Bool {
-        ProcessInfo.processInfo.arguments.contains("UI_TESTING")
-    }
-
-    private var enableSearch: Bool {
-        isUITesting || LayoutMetrics.isCompact(horizontalSizeClass)
-    }
-
     private var displayedPrograms: [(ProgramCategory, [SampleProgram])] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return SampleProgramLibrary.grouped() }
         return SampleProgramLibrary.grouped().compactMap { category, programs in
             let filtered = programs.filter {
                 $0.filename.lowercased().contains(query) || $0.title.lowercased().contains(query)
+                    || $0.description.lowercased().contains(query)
             }
             return filtered.isEmpty ? nil : (category, filtered)
         }
@@ -31,33 +24,66 @@ struct ProgramLibraryView: View {
         NavigationSplitView {
             List(selection: $selectedProgram) {
                 ForEach(displayedPrograms, id: \.0) { category, programs in
-                    Section(category.rawValue) {
+                    Section {
                         ForEach(programs) { program in
                             NavigationLink(value: program) {
                                 programRow(program)
                             }
+                            .listRowBackground(rowBackground(isSelected: program == selectedProgram))
                         }
+                    } header: {
+                        Text(category.rawValue)
+                            .font(QBTheme.monoSmall.weight(.semibold))
+                            .foregroundStyle(QBTheme.yellow)
+                            .textCase(nil)
                     }
                 }
             }
-            .font(QBTheme.monoFont)
+            .overlay {
+                if displayedPrograms.isEmpty { ContentUnavailableView.search(text: searchText) }
+            }
+            .scrollContentBackground(.hidden)
+            .background(QBTheme.background)
             .navigationTitle("Sample Programs")
-            .modifier(ConditionalSampleSearch(isEnabled: enableSearch, text: $searchText))
+            .navigationBarTitleDisplayMode(.inline)
+            .dosNavigationBar()
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Filter samples"
+            )
+            .autocorrectionDisabled()   // or CALLSTACK turns into CALL STACK
+            .textInputAutocapitalization(.characters)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
         } detail: {
             if let program = selectedProgram {
-                ProgramDetailPane(program: program, viewModel: viewModel, onClose: { dismiss() })
+                ProgramDetailPane(program: program, viewModel: viewModel)
+                    .dosNavigationBar()
             } else {
                 ContentUnavailableView(
                     "Select a Program",
                     systemImage: "doc.text",
                     description: Text("Choose one of \(SampleProgramLibrary.programCount) sample programs to load into the editor.")
                 )
+                .background(QBTheme.background)
             }
         }
+        .tint(QBTheme.yellow)
+        .largeSheet()
         .onAppear { selectInitialProgramIfNeeded() }
         .onChange(of: horizontalSizeClass) { _, _ in
             selectInitialProgramIfNeeded()
         }
+    }
+
+    private func rowBackground(isSelected: Bool) -> Color {
+        isSelected && !LayoutMetrics.isCompact(horizontalSizeClass)
+            ? QBTheme.statusBackground.opacity(0.55)
+            : QBTheme.immediateBackground
     }
 
     private func selectInitialProgramIfNeeded() {
@@ -66,13 +92,14 @@ struct ProgramLibraryView: View {
         }
     }
 
-    @ViewBuilder
     private func programRow(_ program: SampleProgram) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(program.filename)
                 .font(QBTheme.monoTitle)
+                .foregroundStyle(.white)
             Text(program.title)
                 .font(QBTheme.monoSmall)
+                .foregroundStyle(QBTheme.lineNumberText)
         }
         .accessibilityIdentifier("sample_\(program.filename)")
 
@@ -82,7 +109,6 @@ struct ProgramLibraryView: View {
 private struct ProgramDetailPane: View {
     let program: SampleProgram
     @ObservedObject var viewModel: IDEViewModel
-    let onClose: () -> Void
     @SwiftUI.Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
@@ -91,119 +117,38 @@ private struct ProgramDetailPane: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(program.filename)
                         .font(QBTheme.monoTitle)
-                        .foregroundStyle(QBTheme.editorBackground)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(QBTheme.menuText.opacity(0.92))
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .foregroundStyle(QBTheme.barText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(QBTheme.barBackground)
                     Text(program.title)
-                        .font(.headline)
+                        .font(.system(.title3, design: .monospaced).bold())
                     Text(program.description)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                }
+
+                HStack(spacing: 10) {
+                    Button("► Load & Run") {
+                        viewModel.loadSampleProgram(program)
+                        viewModel.runProgram()
+                    }
+                    .buttonStyle(DOSButtonStyle(kind: .go, expands: true))
+                    .accessibilityLabel("Load and run")
+                    .accessibilityIdentifier("loadAndRun")
+
+                    Button("Load") { viewModel.loadSampleProgram(program) }
+                        .buttonStyle(DOSButtonStyle(expands: true))
+                        .accessibilityIdentifier("loadProgram")
                 }
 
                 BasicCodePreview(code: program.code)
-
-                actionButtons
             }
-            .padding(LayoutMetrics.isCompact(horizontalSizeClass) ? 16 : 20)
-        }
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var actionButtons: some View {
-        HStack(spacing: 10) {
-            SampleActionButton(title: "Load", icon: "doc.text", style: .primary) {
-                viewModel.loadSampleProgram(program)
-                onClose()
-            }
-            .accessibilityIdentifier("loadProgram")
-
-            SampleActionButton(title: "Load & Run", icon: "play.fill", style: .accent) {
-                viewModel.loadSampleProgram(program)
-                onClose()
-                viewModel.runProgram()
-            }
-            .accessibilityIdentifier("loadAndRun")
-
-            SampleActionButton(title: "Cancel", icon: "xmark", style: .secondary) {
-                onClose()
-            }
-        }
-    }
-}
-
-struct SampleActionButton: View {
-    enum Style {
-        case primary, accent, secondary
-    }
-
-    let title: String
-    let icon: String
-    let style: Style
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .bold))
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
+            .foregroundStyle(.white)
+            .padding(LayoutMetrics.isCompact(horizontalSizeClass) ? 16 : 24)
+            .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 11)
-            .foregroundStyle(foreground)
-            .background(background)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(border, lineWidth: 1)
-            )
         }
-        .buttonStyle(.plain)
-    }
-
-    private var foreground: Color {
-        switch style {
-        case .primary: .white
-        case .accent: Color(red: 0.05, green: 0.08, blue: 0.2)
-        case .secondary: QBTheme.menuText.opacity(0.9)
-        }
-    }
-
-    private var background: Color {
-        switch style {
-        case .primary: Color(red: 0.1, green: 0.35, blue: 0.85)
-        case .accent: Color(red: 0.95, green: 0.88, blue: 0.35)
-        case .secondary: Color(red: 0.05, green: 0.1, blue: 0.35)
-        }
-    }
-
-    private var border: Color {
-        switch style {
-        case .primary: Color.white.opacity(0.35)
-        case .accent: Color.white.opacity(0.55)
-        case .secondary: QBTheme.menuText.opacity(0.25)
-        }
-    }
-}
-
-private struct ConditionalSampleSearch: ViewModifier {
-    let isEnabled: Bool
-    @Binding var text: String
-
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content
-                .searchable(text: $text, prompt: "Filter samples")
-                .accessibilityIdentifier("sampleProgramSearch")
-        } else {
-            content
-        }
+        .background(QBTheme.background)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

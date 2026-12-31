@@ -3,6 +3,7 @@ import SwiftUI
 private enum FunctionKey {
     static let f1 = "\u{F704}"
     static let f5 = "\u{F708}"
+    static let f6 = "\u{F709}"
     static let f8 = "\u{F70B}"
     static let f9 = "\u{F70C}"
 }
@@ -13,8 +14,19 @@ struct KeyboardShortcutsModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onKeyPress(phases: .down) { press in
+                // The editor has its own key commands, and everything else is typing.
+                guard !viewModel.isEditingSource else { return .ignored }
                 // Forward printable keys to INKEY$ while a program is running
-                if viewModel.isRunning, !viewModel.showInputPrompt {
+                if viewModel.isRunning, !viewModel.showInputPrompt,
+                   press.modifiers.isDisjoint(with: [.command, .control]) {
+                    let arrows: [KeyEquivalent: String] = [
+                        .leftArrow: ProgramKey.left, .rightArrow: ProgramKey.right,
+                        .upArrow: ProgramKey.up, .downArrow: ProgramKey.down
+                    ]
+                    if let key = arrows[press.key] ?? (press.key == .return ? "\r" : nil) {
+                        viewModel.injectKey(key)
+                        return .handled
+                    }
                     let chars = press.characters
                     if !chars.isEmpty && chars.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value < 127 }) {
                         viewModel.injectKey(chars)
@@ -31,6 +43,9 @@ struct KeyboardShortcutsModifier: ViewModifier {
                     } else {
                         viewModel.handleShortcut(.run)
                     }
+                    return .handled
+                case FunctionKey.f6:
+                    viewModel.handleShortcut(.toggleOutput)
                     return .handled
                 case FunctionKey.f8:
                     viewModel.handleShortcut(.step)
@@ -60,16 +75,9 @@ struct KeyboardShortcutsModifier: ViewModifier {
                 }
                 return .ignored
             }
-            .onKeyPress(.init("\r"), phases: .down) { press in
-                if viewModel.showWelcome {
-                    viewModel.handleShortcut(.dismissWelcomeToGuide)
-                    return .handled
-                }
-                if !viewModel.immediateInput.isEmpty {
-                    viewModel.handleShortcut(.runImmediate)
-                    return .handled
-                }
-                viewModel.handleShortcut(.run)
+            .onKeyPress(.return, phases: .down) { _ in
+                guard viewModel.showWelcome else { return .ignored }
+                viewModel.handleShortcut(.dismissWelcomeToGuide)
                 return .handled
             }
             .onKeyPress(.escape, phases: .down) { _ in
@@ -83,41 +91,11 @@ struct KeyboardShortcutsModifier: ViewModifier {
                 } else if viewModel.showRunOutput {
                     viewModel.handleShortcut(.returnToEditor)
                 } else {
-                    viewModel.handleShortcut(.clear)
+                    return .ignored
                 }
                 return .handled
             }
-            .onKeyPress(.init("1"), phases: .down) { press in
-                guard press.modifiers.contains(.function) else { return .ignored }
-                viewModel.handleShortcut(.help)
-                return .handled
-            }
-            .onKeyPress(.init("5"), phases: .down) { press in
-                guard press.modifiers.contains(.function) else { return .ignored }
-                viewModel.handleShortcut(.run)
-                return .handled
-            }
-            .onKeyPress(.init("f"), phases: .down) { press in
-                guard press.modifiers.contains(.command) else { return .ignored }
-                viewModel.handleShortcut(.find)
-                return .handled
-            }
-            .onKeyPress(.init("g"), phases: .down) { press in
-                guard press.modifiers.contains(.command) else { return .ignored }
-                viewModel.handleShortcut(.findNext)
-                return .handled
-            }
     }
-}
-
-private func inkeyString(from press: KeyPress) -> String {
-    if press.key == .return {
-        return "\r"
-    }
-    if press.key == .space {
-        return " "
-    }
-    return press.characters
 }
 
 extension View {
