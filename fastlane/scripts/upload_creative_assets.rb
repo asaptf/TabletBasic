@@ -1,14 +1,13 @@
 #!/usr/bin/env ruby
 # App Asset Library API: https://developer.apple.com/documentation/appstoreconnectapi/app-asset-library
-require 'spaceship'
+require_relative 'asc_login'
 require 'json'
 require 'digest'
 
 root = File.expand_path('../..', __dir__)
 state_path = File.join(root, 'fastlane/creative/upload-state.json')
 state = File.exist?(state_path) ? JSON.parse(File.read(state_path)) : { 'assets' => {} }
-user = ENV.fetch('FASTLANE_APPLE_ID')
-Spaceship::ConnectAPI.login(user, nil, use_portal: false, tunes_team_id: ENV['FASTLANE_ITC_TEAM_ID'])
+asc_login
 c = Spaceship::ConnectAPI.client.tunes_request_client
 app = Spaceship::ConnectAPI::App.find('com.tabletbasic.app') or abort 'TabletBasic not found'
 library = c.get("v1/apps/#{app.id}/assetLibrary").body.fetch('data').fetch('id')
