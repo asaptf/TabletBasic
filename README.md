@@ -19,8 +19,9 @@ being an emulator or a Microsoft product.
 - Adaptive iPhone Duo layouts that preserve the selected sample or lesson when folding and unfolding.
 - A built-in BASIC interpreter written in Swift.
 - Immediate mode for trying small expressions and statements quickly.
-- A learning guide with 17 step-by-step chapters covering the full language.
-- A sample program library with 81 built-in programs.
+- A learning guide with 17 step-by-step chapters. Each one ends with an exercise that the
+  app checks by running your program.
+- A sample program library with 82 built-in programs, including `TORUS.BAS`.
 - Open, save, and save-as for `.bas` files via the system file picker.
 - Interactive `INPUT` prompts while a program runs.
 - Text output plus simple graphics output inspired by classic `SCREEN 13`.
