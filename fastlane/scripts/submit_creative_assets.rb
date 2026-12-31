@@ -25,6 +25,12 @@ state['assets'].each do |key, asset|
     abort 'Artwork is not ready for review; wait for Apple processing and retry.'
   end
 end
+# Artwork placed on a version goes to review together with it.
+if !state['review_submission_id'] && state['assets'].values.all? { |asset| %w[WAITING_FOR_REVIEW IN_REVIEW ACCEPTED APPROVED].include?(asset['state']) }
+  File.write(path, JSON.pretty_generate(state) + "\n")
+  puts 'Creative review: already submitted with the app version'
+  exit
+end
 unless state['review_submission_id']
   data = c.post('v1/reviewSubmissions', { data: { type: 'reviewSubmissions', relationships: {
     app: { data: { type: 'apps', id: state.fetch('app_id') } }
