@@ -258,6 +258,18 @@ final class ControlFlowTests: XCTestCase {
         await assertError("F\nSUB F\nF\nEND SUB", contains: "keeps calling itself")
     }
 
+    func testImmediateModeSeesTheLastProgramsVariables() async {
+        let interpreter = QBInterpreter()
+        let output = ConsoleOutputHandler()
+        interpreter.output = output
+        await interpreter.run("TOTAL = 42\nDIM A(3)\nA(2) = 7")
+        await interpreter.runImmediate("? TOTAL + A(2)")
+        XCTAssertNil(interpreter.lastError)
+        XCTAssertEqual(output.buffer, "49\n")
+        await interpreter.run("PRINT TOTAL")
+        XCTAssertEqual(output.buffer, "49\n0\n")
+    }
+
     func testBreakpointInsideIfBlock() async {
         let interpreter = QBInterpreter()
         let output = ConsoleOutputHandler()
