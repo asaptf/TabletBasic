@@ -5,8 +5,9 @@ Inspired by Microsoft QuickBASIC, TabletBasic brings back the fast, friendly lea
 Designed for learning:
 - Write and run BASIC programs in a focused retro IDE.
 - Try quick commands in immediate mode.
-- Explore 81 built-in sample programs across 8 categories.
-- Follow beginner-friendly lessons.
+- Explore 82 built-in sample programs across 8 categories.
+- Follow 17 beginner-friendly chapters, each with an exercise that the app checks for you.
+- Watch TORUS.BAS draw a shaded torus and set its colors in motion.
 - Learn variables, loops, conditions, subroutines, arrays, data, random numbers, and expressions.
 - Draw simple graphics with SCREEN, LINE, CIRCLE, PSET, and COLOR.
 

@@ -1,3 +1,9 @@
-Ready for iPhone Duo: menus and editor adapt as you fold, unfold, and resize the app. Your selected sample program or lesson stays open across layout changes.
+Learn by doing: every chapter of the Learning Guide now ends with an exercise. Write the program, tap Check, and TabletBasic runs it and tells you what is right or what to fix. Hints are there when you get stuck.
 
-This update also improves keyboard and INPUT prompt layout, fixes Find and Replace after editing a document, and keeps editor text and line numbers aligned when the window changes size.
+New sample: TORUS.BAS draws a shaded torus and sets its colors in motion. Open it from the welcome screen.
+
+A fresh look that is still blue: clearer menus and buttons, a new icon, a full-screen output view, and an output pane you can resize. iPhone now has the same menu bar as iPad.
+
+The BASIC engine was rebuilt. Programs run faster, variables inside a SUB stay local, error messages name the line and suggest a fix, and PRINT puts spaces around numbers, as in QuickBASIC.
+
+Also fixed: Return on a hardware keyboard now starts a new line instead of running the program.
