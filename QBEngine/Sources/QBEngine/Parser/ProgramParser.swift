@@ -83,7 +83,7 @@ public struct ProgramParser {
         var headerParser = lineParser(for: header)
         let firstCondition = try located(header) { try headerParser.parseIfHeaderCondition() }
 
-        var clauses: [(condition: Expr, body: [Statement])] = [(firstCondition, [])]
+        var clauses: [(condition: Expr, body: [Statement], sourceLine: Int)] = [(firstCondition, [], header.sourceLine)]
         var elseBody: [Statement]?
         var segment: [PhysicalLine] = []
         var pending: [Statement] = []
@@ -111,10 +111,14 @@ public struct ProgramParser {
             if depth == 0, keyword == .endIf {
                 try flush()
                 var result = elseBody
-                for clause in clauses.reversed() {
-                    result = [.ifStmt(clause.condition, clause.body, result)]
+                for clause in clauses.dropFirst().reversed() {
+                    // The mark comes before the test, so an error in ELSEIF names its own line.
+                    result = [
+                        .lineMark(sourceLine: clause.sourceLine, lineNumber: nil),
+                        .ifStmt(clause.condition, clause.body, result)
+                    ]
                 }
-                return (result![0], index - start)
+                return (.ifStmt(clauses[0].condition, clauses[0].body, result), index - start)
             }
             if depth == 0, keyword == .elseIf || keyword == .else {
                 guard elseBody == nil else {
@@ -123,7 +127,7 @@ public struct ProgramParser {
                 try flush()
                 try located(line) {
                     if keyword == .elseIf {
-                        clauses.append((try parser.parseElseIfHeaderCondition(), []))
+                        clauses.append((try parser.parseElseIfHeaderCondition(), [], line.sourceLine))
                     } else {
                         try parser.skipElse()
                         elseBody = []
@@ -146,14 +150,21 @@ public struct ProgramParser {
         let selector = try located(header) { try headerParser.parseSelectCaseHeader() }
 
         var clauses: [CaseClause] = []
-        var current: (tests: [CaseTest], isElse: Bool, inline: [Statement])?
+        var current: (tests: [CaseTest], isElse: Bool, inline: [Statement], sourceLine: Int)?
         var segment: [PhysicalLine] = []
 
         func flush() throws {
             let body = try parseBlockBody(segment)
             segment = []
             guard let clause = current else { return }
-            clauses.append(CaseClause(tests: clause.tests, isElse: clause.isElse, statements: clause.inline + body))
+            clauses.append(
+                CaseClause(
+                    tests: clause.tests,
+                    isElse: clause.isElse,
+                    statements: clause.inline + body,
+                    sourceLine: clause.sourceLine
+                )
+            )
         }
 
         var index = start + 1
@@ -173,11 +184,7 @@ public struct ProgramParser {
                 try located(line) {
                     let (tests, isElse) = try parser.parseCaseHeader()
                     let inline = try parser.parseStatementList()
-                    current = (
-                        tests,
-                        isElse,
-                        [.lineMark(sourceLine: line.sourceLine, lineNumber: nil)] + inline
-                    )
+                    current = (tests, isElse, inline, line.sourceLine)
                 }
                 continue
             }
@@ -1006,6 +1013,7 @@ private struct LineParser {
     }
 
     mutating func parseIfHeaderCondition() throws -> Expr {
+        _ = takeLineNumber()
         try consumeKeyword(.if)
         let condition = try parseExpression()
         try consumeKeyword(.then)
@@ -1013,6 +1021,7 @@ private struct LineParser {
     }
 
     mutating func parseElseIfHeaderCondition() throws -> Expr {
+        _ = takeLineNumber()
         try consumeKeyword(.elseif)
         let condition = try parseExpression()
         try consumeKeyword(.then)
@@ -1020,6 +1029,7 @@ private struct LineParser {
     }
 
     mutating func parseSelectCaseHeader() throws -> Expr {
+        _ = takeLineNumber()
         try consumeKeyword(.select)
         try consumeKeyword(.case)
         return try parseExpression()
@@ -1104,25 +1114,30 @@ private struct LineParser {
 
     /// DATA items are read from the raw text, because unquoted words are legal strings there.
     private mutating func parseDataList() throws -> [Expr] {
-        let start = pos > 0 ? tokens[pos - 1].column - 1 + "DATA".count : 0
-        pos = tokens.count
+        let text = source.dropFirst(pos > 0 ? tokens[pos - 1].column - 1 + "DATA".count : 0)
         var items: [String] = [""]
-        var inQuotes = false
-        for character in source.dropFirst(start) {
-            if character == "\"" { inQuotes.toggle() }
-            if !inQuotes, character == "'" { break }
-            if !inQuotes, character == "," {
+        var index = text.startIndex
+        while index < text.endIndex, text[index] != ":", !Lexer.startsComment(text[index]) {
+            let next = Lexer.startsString(text[index])
+                ? Lexer.endOfString(in: text, from: index)
+                : text.index(after: index)
+            if text[index] == "," {
                 items.append("")
             } else {
-                items[items.count - 1].append(character)
+                items[items.count - 1] += text[index..<next]
             }
+            index = next
         }
+        // Statements after a colon belong to the program again.
+        let end = source.distance(from: source.startIndex, to: index)
+        pos = tokens.firstIndex { $0.column > end } ?? tokens.count
         return try items.map { item in
             let text = item.trimmingCharacters(in: .whitespaces)
-            if text.hasPrefix("\"") {
-                return .string(text.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
-            }
             let tokens = Lexer.lineTokens(text)
+            if text.first.map(Lexer.startsString) == true {
+                if case .string(let value)? = tokens.first?.kind { return .string(value) }
+                return .string(String(text.dropFirst()))
+            }
             let digits = tokens.first?.kind == .minus || tokens.first?.kind == .plus ? Array(tokens.dropFirst()) : tokens
             if digits.count == 1 {
                 switch digits[0].kind {

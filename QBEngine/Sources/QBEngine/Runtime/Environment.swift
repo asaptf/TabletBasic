@@ -13,6 +13,8 @@ private struct VariableScope {
     var arrays: [String: QBArray] = [:]
     /// By-reference parameters, SHARED and STATIC names.
     var aliases: [String: Alias] = [:]
+    /// Parameters passed by value or as arrays. They hide DIM SHARED variables of the same name.
+    var parameters: Set<String> = []
 }
 
 /// Program state. Names are expected in the parser's canonical form: uppercase, `$` kept for text.
@@ -56,8 +58,9 @@ public final class Environment: @unchecked Sendable {
 
     // MARK: - Types
 
+    /// Adds types; those of the last program stay known in the immediate window.
     public func registerTypes(_ defs: [String: TypeDef]) {
-        typeDefs = defs
+        typeDefs.merge(defs) { _, new in new }
     }
 
     public func defaultType(for name: String) -> QBType {
@@ -72,19 +75,23 @@ public final class Environment: @unchecked Sendable {
         }
     }
 
-    public func makeRecord(typeName: String) throws -> QBValue {
+    /// - Parameter outer: records being built around this one, to find a type inside itself.
+    private func makeRecord(typeName: String, outer: Set<String> = []) throws -> QBValue {
+        guard !outer.contains(typeName) else {
+            throw QBError.runtime("TYPE \(typeName) contains itself")
+        }
         guard let def = typeDefs[typeName] else {
             throw QBError.runtime("Unknown type \(typeName)")
         }
         var fields: [String: QBValue] = [:]
         for field in def.fields {
-            fields[field.name] = try initialValue(for: field.type)
+            fields[field.name] = try initialValue(for: field.type, outer: outer.union([typeName]))
         }
         return .record(typeName: def.name, fields: fields)
     }
 
-    public func initialValue(for type: QBType) throws -> QBValue {
-        if case .userType(let name) = type { return try makeRecord(typeName: name) }
+    private func initialValue(for type: QBType, outer: Set<String> = []) throws -> QBValue {
+        if case .userType(let name) = type { return try makeRecord(typeName: name, outer: outer) }
         return defaultValue(for: type)
     }
 
@@ -120,12 +127,14 @@ public final class Environment: @unchecked Sendable {
 
     public func bindParameter(name: String, type: QBType, value: QBValue) throws {
         guard let current = scopes.indices.last else { return }
+        scopes[current].parameters.insert(name)
         scopes[current].types[name] = type
         scopes[current].values[name] = try coerce(value, to: type, name: name)
     }
 
     public func bindParameter(name: String, array: QBArray) {
         guard let current = scopes.indices.last else { return }
+        scopes[current].parameters.insert(name)
         scopes[current].arrays[name] = array
     }
 
@@ -146,7 +155,7 @@ public final class Environment: @unchecked Sendable {
         while target.depth >= 0 {
             if let alias = scopes[target.depth].aliases[target.name] {
                 target = alias
-            } else if sharedNames.contains(target.name) {
+            } else if sharedNames.contains(target.name), !scopes[target.depth].parameters.contains(target.name) {
                 return .init(name: target.name, depth: Self.globalDepth)
             } else {
                 break
@@ -360,11 +369,11 @@ public final class QBArray: @unchecked Sendable {
         self.upperBounds = uppers
         var count = 1
         for (lower, upper) in zip(lowers, uppers) {
-            let (product, overflow) = count.multipliedReportingOverflow(by: upper - lower + 1)
-            guard !overflow, product <= Self.maximumElements else {
+            let (span, isTooWide) = upper.subtractingReportingOverflow(lower)
+            guard !isTooWide, span < Self.maximumElements, count * (span + 1) <= Self.maximumElements else {
                 throw QBError.runtime("Array is too large")
             }
-            count = product
+            count *= span + 1
         }
         self.storage = Array(repeating: initialValue ?? defaultValue(for: type), count: count)
     }

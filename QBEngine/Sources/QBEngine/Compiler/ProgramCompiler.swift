@@ -45,8 +45,9 @@ struct ProgramCompiler {
     // MARK: - Lines and labels
 
     private mutating func beginLine(sourceLine: Int, lineNumber: Int?) {
+        // A body on the line of its own ELSEIF or CASE does not start that line again.
+        if sourceLine != self.sourceLine { startsLine = true }
         self.sourceLine = sourceLine
-        startsLine = true
         guard let lineNumber else { return }
         place(label(forLine: lineNumber))
         data.lineStarts.append((line: lineNumber, index: data.items.count))
@@ -136,6 +137,7 @@ struct ProgramCompiler {
             emit(.selectBegin(selector, slot: slot))
             for clause in clauses {
                 let next = newLabel()
+                beginLine(sourceLine: clause.sourceLine, lineNumber: nil)
                 if !clause.isElse {
                     emit(.caseTest(clause.tests, slot: slot, miss: next))
                 }
@@ -178,7 +180,10 @@ struct ProgramCompiler {
             loops.removeLast()
 
         case .doLoop(let mode, _, _):
-            openConditionLoop(.do, exitUnless: Self.continueCondition(mode))
+            let condition = Self.continueCondition(mode)
+            // A bare DO does nothing, but the debugger can still stop on its line.
+            if condition == nil, startsLine { emit(.statement(.rem(""))) }
+            openConditionLoop(.do, exitUnless: condition)
         case .loop(let bottomMode):
             guard let open = loops.last, case .do = open.kind else {
                 throw QBError.syntax("LOOP without DO at line \(sourceLine)")
