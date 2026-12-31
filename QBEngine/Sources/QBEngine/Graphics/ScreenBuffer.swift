@@ -16,299 +16,533 @@ public enum ScreenMode: Sendable, Equatable {
     case text(columns: Int, rows: Int)
     case medium(width: Int, height: Int, colors: Int)
     case high(width: Int, height: Int)
+    case ega(width: Int, height: Int)
+    case vga16(width: Int, height: Int)
     case vga256(width: Int, height: Int)
 }
 
+/// An immutable copy of the visible page, ready to become an image.
+public struct ScreenSnapshot: Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+    /// Width divided by height of the picture on a real monitor. Pixels are not square in every mode.
+    public let displayAspect: Double
+    /// Four bytes per pixel: red, green, blue, 255.
+    public let rgba: [UInt8]
+}
+
+/// The program draws from its own thread while the app reads snapshots, so every access is locked.
 public final class ScreenBuffer: @unchecked Sendable {
+    public static let pageCount = 8
+
+    private let lock = NSRecursiveLock()
+    private var pages: [[UInt8]]
+    private var activePage = 0
+    private var visiblePage = 0
+    private var palette: [QBColor]
+    private var windowMap: WindowMap?
+    /// The last point drawn, in pixels. LINE -(x, y), STEP and DRAW continue from here.
+    private var lastX = 0
+    private var lastY = 0
+    private var drawAngle = 0
+    private var drawScale = 1.0
+
     public private(set) var mode: ScreenMode = .text(columns: 80, rows: 25)
-    public private(set) var pixels: [QBColor]
-    public private(set) var pixelIndices: [Int]
-    public private(set) var width: Int = 80
-    public private(set) var height: Int = 25
-    public var foreground: Int = 15
-    public var background: Int = 0
-    public var cursorRow: Int = 1
-    public var cursorCol: Int = 1
-    public var textRows: Int = 25
-    public var textCols: Int = 80
-    public var textCells: [Character]
-    public var sprites: [String: [Int]] = [:]
+    public private(set) var width = 80
+    public private(set) var height = 25
+    public private(set) var foreground = 15
+    public private(set) var background = 0
+    public private(set) var cursorRow = 1
+    public private(set) var cursorCol = 1
+    public private(set) var textRows = 25
+    public private(set) var textCols = 80
+    public private(set) var textCells: [Character]
+    private var sprites: [String: Sprite] = [:]
+    private var changeCount = 0
 
-    private var drawX: Int = 0
-    private var drawY: Int = 0
-    private var drawAngle: Int = 0
-    private var drawScale: Double = 1.0
+    private struct Sprite {
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
+    }
 
-    private static let palette: [QBColor] = [
-        QBColor(red: 0, green: 0, blue: 0),
-        QBColor(red: 0, green: 0, blue: 170),
-        QBColor(red: 0, green: 170, blue: 0),
-        QBColor(red: 0, green: 170, blue: 170),
-        QBColor(red: 170, green: 0, blue: 0),
-        QBColor(red: 170, green: 0, blue: 170),
-        QBColor(red: 170, green: 85, blue: 0),
-        QBColor(red: 170, green: 170, blue: 170),
-        QBColor(red: 85, green: 85, blue: 85),
-        QBColor(red: 85, green: 85, blue: 255),
-        QBColor(red: 85, green: 255, blue: 85),
-        QBColor(red: 85, green: 255, blue: 255),
-        QBColor(red: 255, green: 85, blue: 85),
-        QBColor(red: 255, green: 85, blue: 255),
-        QBColor(red: 255, green: 255, blue: 85),
-        QBColor(red: 255, green: 255, blue: 255)
-    ]
-
-    /// Standard VGA mode 13h DAC palette (256 colors).
-    private static let vgaPalette: [QBColor] = {
-        var colors = palette
-        let levels: [UInt8] = [0, 51, 102, 153, 204, 255]
-        for red in levels {
-            for green in levels {
-                for blue in levels {
-                    colors.append(QBColor(red: red, green: green, blue: blue))
-                }
-            }
-        }
-        for level in 0..<24 {
-            let gray = UInt8(level * 10 + 8)
-            colors.append(QBColor(red: gray, green: gray, blue: gray))
-        }
-        return colors
-    }()
+    /// WINDOW coordinates: maps logical units to pixels.
+    private struct WindowMap {
+        let left: Double
+        let top: Double
+        let scaleX: Double
+        let scaleY: Double
+    }
 
     public init() {
-        pixels = Array(repeating: Self.palette[0], count: 80 * 25)
-        pixelIndices = Array(repeating: 0, count: 80 * 25)
+        palette = Palettes.ega16
+        pages = [Array(repeating: 0, count: 80 * 25)]
         textCells = Array(repeating: " ", count: 80 * 25)
     }
 
-    /// Restores the default text mode and clears all pixels (e.g. before running a new program).
-    public func reset() {
-        mode = .text(columns: 80, rows: 25)
-        width = 80
-        height = 25
-        textCols = 80
-        textRows = 25
-        foreground = 15
-        background = 0
-        sprites.removeAll()
-        drawX = 0
-        drawY = 0
-        drawAngle = 0
-        drawScale = 1.0
-        cls()
-    }
+    // MARK: - Reading
+
+    /// Grows with every visible change, so the app can skip redrawing identical frames.
+    public var revision: Int { lock.withLock { changeCount } }
 
     public var isGraphicsMode: Bool {
-        switch mode {
-        case .text:
-            return false
-        case .medium, .high, .vga256:
+        lock.withLock {
+            if case .text = mode { return false }
             return true
         }
     }
 
-    public func setScreen(modeValue: Int, colorSwitch: Int = 0, ap: Int = 0) {
-        _ = colorSwitch
-        _ = ap
-        switch modeValue {
-        case 0:
-            mode = .text(columns: 80, rows: 25)
-            resize(width: 640, height: 400)
-            textCols = 80
-            textRows = 25
-        case 1:
-            mode = .medium(width: 320, height: 200, colors: 2)
-            resize(width: 320, height: 200)
-            textCols = 40
-            textRows = 25
-        case 2:
-            mode = .high(width: 640, height: 200)
-            resize(width: 640, height: 200)
-            textCols = 80
-            textRows = 25
-        case 13:
-            mode = .vga256(width: 320, height: 200)
-            resize(width: 320, height: 200)
-            textCols = 40
-            textRows = 25
-        default:
-            mode = .text(columns: 80, rows: 25)
-            resize(width: 640, height: 400)
-            textCols = 80
-            textRows = 25
+    public var pixels: [QBColor] {
+        lock.withLock { pages[visiblePage].map { colorAt(index: Int($0)) } }
+    }
+
+    public func snapshot() -> ScreenSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        var lookup = [UInt8](repeating: 255, count: 256 * 4)
+        for index in 0..<256 {
+            let color = colorAt(index: index)
+            lookup[index * 4] = color.red
+            lookup[index * 4 + 1] = color.green
+            lookup[index * 4 + 2] = color.blue
         }
-        cls()
-    }
-
-    public func cls() {
-        let bg = colorAt(index: background)
-        pixels = Array(repeating: bg, count: width * height)
-        pixelIndices = Array(repeating: background, count: width * height)
-        textCells = Array(repeating: " ", count: textCols * textRows)
-        cursorRow = 1
-        cursorCol = 1
-    }
-
-    public func setColor(foreground fg: Int, background bg: Int? = nil) {
-        foreground = max(0, min(fg, 255))
-        if let bg {
-            background = max(0, min(bg, 255))
+        let page = pages[visiblePage]
+        let rgba = [UInt8](unsafeUninitializedCapacity: page.count * 4) { buffer, count in
+            for (offset, index) in page.enumerated() {
+                let source = Int(index) * 4
+                buffer[offset * 4] = lookup[source]
+                buffer[offset * 4 + 1] = lookup[source + 1]
+                buffer[offset * 4 + 2] = lookup[source + 2]
+                buffer[offset * 4 + 3] = 255
+            }
+            count = page.count * 4
         }
+        return ScreenSnapshot(width: width, height: height, displayAspect: displayAspect, rgba: rgba)
     }
 
-    public func locate(row: Int, col: Int) {
-        cursorRow = max(1, min(row, textRows))
-        cursorCol = max(1, min(col, textCols))
+    /// 320×200 keeps square pixels, which is what the bundled programs were drawn for.
+    private var displayAspect: Double {
+        width == 320 ? Double(width) / Double(height) : 4.0 / 3.0
     }
 
-    public func textAt(row: Int, col: Int) -> Character {
-        let r = max(1, min(row, textRows))
-        let c = max(1, min(col, textCols))
-        let index = (r - 1) * textCols + (c - 1)
-        guard index >= 0 && index < textCells.count else { return " " }
-        return textCells[index]
-    }
-
-    public func writeText(_ text: String, advanceLine: Bool) {
-        for char in text {
-            if char == "\n" {
-                cursorCol = 1
-                cursorRow += 1
-                if cursorRow > textRows {
-                    scrollText()
-                }
-                continue
-            }
-            let index = (cursorRow - 1) * textCols + (cursorCol - 1)
-            if index >= 0 && index < textCells.count {
-                textCells[index] = char
-            }
-            if !isGraphicsMode {
-                drawCharacter(char, row: cursorRow, col: cursorCol)
-            }
-            cursorCol += 1
-            if cursorCol > textCols {
-                cursorCol = 1
-                cursorRow += 1
-                if cursorRow > textRows {
-                    scrollText()
-                }
-            }
-        }
-        if advanceLine {
-            cursorCol = 1
-            cursorRow += 1
-            if cursorRow > textRows {
-                scrollText()
-            }
-        }
-    }
-
-    public func pset(x: Int, y: Int, colorIndex: Int) {
-        guard x >= 0, y >= 0, x < width, y < height else { return }
-        let idx = y * width + x
-        pixelIndices[idx] = colorIndex
-        pixels[idx] = colorAt(index: colorIndex)
+    public func colorAt(index: Int) -> QBColor {
+        lock.withLock { palette[max(0, min(index, palette.count - 1))] }
     }
 
     public func point(x: Int, y: Int) -> Int {
-        guard x >= 0, y >= 0, x < width, y < height else { return -1 }
-        return pixelIndices[y * width + x]
+        lock.withLock { contains(x, y) ? Int(pages[activePage][y * width + x]) : -1 }
     }
 
-    public func preset(x: Int, y: Int, colorIndex: Int) {
-        pset(x: x, y: y, colorIndex: colorIndex)
+    public func textAt(row: Int, col: Int) -> Character {
+        lock.withLock {
+            let r = max(1, min(row, textRows))
+            let c = max(1, min(col, textCols))
+            return textCells[(r - 1) * textCols + (c - 1)]
+        }
+    }
+
+    // MARK: - Modes, pages and colors
+
+    /// Restores the default text mode and clears all pixels (e.g. before running a new program).
+    public func reset() {
+        lock.withLock {
+            foreground = 15
+            background = 0
+            sprites.removeAll()
+            configure(mode: .text(columns: 80, rows: 25), width: 80, height: 25, columns: 80)
+        }
+    }
+
+    /// Returns false when the mode is not supported.
+    @discardableResult
+    public func setScreen(modeValue: Int, activePage: Int? = nil, visiblePage: Int? = nil) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let next: (mode: ScreenMode, width: Int, height: Int, columns: Int)
+        switch modeValue {
+        case 0: next = (.text(columns: 80, rows: 25), 640, 400, 80)
+        case 1: next = (.medium(width: 320, height: 200, colors: 4), 320, 200, 40)
+        case 2: next = (.high(width: 640, height: 200), 640, 200, 80)
+        case 7: next = (.ega(width: 320, height: 200), 320, 200, 40)
+        case 8: next = (.ega(width: 640, height: 200), 640, 200, 80)
+        case 9: next = (.ega(width: 640, height: 350), 640, 350, 80)
+        case 12: next = (.vga16(width: 640, height: 480), 640, 480, 80)
+        case 13: next = (.vga256(width: 320, height: 200), 320, 200, 40)
+        default: return false
+        }
+        // Switching pages within the same mode must not erase them.
+        let isPageSwitch = next.mode == mode && (activePage != nil || visiblePage != nil)
+        if !isPageSwitch {
+            configure(mode: next.mode, width: next.width, height: next.height, columns: next.columns)
+        }
+        self.activePage = preparePage(activePage ?? 0)
+        self.visiblePage = preparePage(visiblePage ?? activePage ?? 0)
+        changeCount += 1
+        return true
+    }
+
+    public func copyPage(from source: Int, to destination: Int) {
+        lock.withLock {
+            let from = preparePage(source)
+            let to = preparePage(destination)
+            pages[to] = pages[from]
+            changeCount += 1
+        }
+    }
+
+    public func setColor(foreground fg: Int?, background bg: Int? = nil) {
+        lock.withLock {
+            if let fg { foreground = max(0, min(fg, 255)) }
+            if let bg { background = max(0, min(bg, 255)) }
+        }
+    }
+
+    /// PALETTE attribute, color. The color number is packed the way the current mode expects it.
+    public func setPalette(attribute: Int, color: Int) {
+        lock.withLock {
+            guard palette.indices.contains(attribute) else { return }
+            switch mode {
+            case .vga16, .vga256:
+                palette[attribute] = Palettes.vgaColor(color)
+            case .ega(_, 350):
+                palette[attribute] = Palettes.egaColor(color)
+            default:
+                palette[attribute] = Palettes.ega16[max(0, min(color, 15))]
+            }
+            changeCount += 1
+        }
+    }
+
+    public func resetPalette() {
+        lock.withLock {
+            palette = Palettes.defaults(for: mode)
+            changeCount += 1
+        }
+    }
+
+    public func cls() {
+        lock.withLock {
+            pages[activePage] = Array(repeating: UInt8(background), count: width * height)
+            textCells = Array(repeating: " ", count: textCols * textRows)
+            cursorRow = 1
+            cursorCol = 1
+            changeCount += 1
+        }
+    }
+
+    private func configure(mode: ScreenMode, width: Int, height: Int, columns: Int) {
+        self.mode = mode
+        self.width = width
+        self.height = height
+        textCols = columns
+        textRows = 25
+        palette = Palettes.defaults(for: mode)
+        windowMap = nil
+        activePage = 0
+        visiblePage = 0
+        pages = [[]]
+        lastX = width / 2
+        lastY = height / 2
+        drawAngle = 0
+        drawScale = 1
+        cls()
+    }
+
+    private func preparePage(_ index: Int) -> Int {
+        let page = max(0, min(index, Self.pageCount - 1))
+        while pages.count <= page {
+            pages.append(Array(repeating: UInt8(background), count: width * height))
+        }
+        return page
+    }
+
+    // MARK: - Coordinates
+
+    /// WINDOW (x1, y1)-(x2, y2). `flipped` puts larger y values at the top, like a math graph.
+    public func setWindow(x1: Double, y1: Double, x2: Double, y2: Double, flipped: Bool) {
+        lock.withLock {
+            let left = min(x1, x2)
+            let right = max(x1, x2)
+            let bottom = min(y1, y2)
+            let top = max(y1, y2)
+            guard right > left, top > bottom else { return }
+            let scaleY = Double(height - 1) / (top - bottom)
+            windowMap = WindowMap(
+                left: left,
+                top: flipped ? top : bottom,
+                scaleX: Double(width - 1) / (right - left),
+                scaleY: flipped ? -scaleY : scaleY
+            )
+        }
+    }
+
+    public func clearWindow() {
+        lock.withLock { windowMap = nil }
+    }
+
+    /// Converts program coordinates to pixels. STEP coordinates are relative to the last point.
+    public func pixel(x: Double, y: Double, isStep: Bool = false) -> (x: Int, y: Int) {
+        lock.withLock {
+            var px = x
+            var py = y
+            if let map = windowMap {
+                px = isStep ? x * map.scaleX : (x - map.left) * map.scaleX
+                py = isStep ? y * map.scaleY : (y - map.top) * map.scaleY
+            }
+            if isStep {
+                px += Double(lastX)
+                py += Double(lastY)
+            }
+            return (Self.clampToCanvas(Int(rounding: px)), Self.clampToCanvas(Int(rounding: py)))
+        }
+    }
+
+    public var lastPoint: (x: Int, y: Int) { lock.withLock { (lastX, lastY) } }
+
+    public func moveTo(x: Int, y: Int) {
+        lock.withLock {
+            lastX = x
+            lastY = y
+        }
+    }
+
+    /// Converts a horizontal length, such as a CIRCLE radius, to pixels.
+    public func pixelLength(_ length: Double) -> Int {
+        lock.withLock { Self.clampToCanvas(Int(rounding: length * (windowMap?.scaleX ?? 1))) }
+    }
+
+    /// Far-away points are legal, but walking a line to them must stay cheap.
+    private static func clampToCanvas(_ value: Int) -> Int {
+        max(-32_768, min(value, 32_767))
+    }
+
+    private func contains(_ x: Int, _ y: Int) -> Bool {
+        x >= 0 && y >= 0 && x < width && y < height
+    }
+
+    // MARK: - Text
+
+    public func locate(row: Int?, col: Int?) {
+        lock.withLock {
+            if let row { cursorRow = max(1, min(row, textRows)) }
+            if let col { cursorCol = max(1, min(col, textCols)) }
+        }
+    }
+
+    public func writeText(_ text: String, advanceLine: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        for char in text {
+            if char == "\n" {
+                newLine()
+                continue
+            }
+            textCells[(cursorRow - 1) * textCols + (cursorCol - 1)] = char
+            cursorCol += 1
+            if cursorCol > textCols { newLine() }
+        }
+        if advanceLine { newLine() }
+    }
+
+    private func newLine() {
+        cursorCol = 1
+        cursorRow += 1
+        guard cursorRow > textRows else { return }
+        textCells.removeFirst(textCols)
+        textCells += Array(repeating: " ", count: textCols)
+        cursorRow = textRows
+    }
+
+    // MARK: - Drawing (pixel coordinates)
+
+    public func pset(x: Int, y: Int, colorIndex: Int) {
+        lock.withLock {
+            plot(x, y, UInt8(clamping: colorIndex))
+            changeCount += 1
+        }
+    }
+
+    private func plot(_ x: Int, _ y: Int, _ color: UInt8) {
+        guard contains(x, y) else { return }
+        pages[activePage][y * width + x] = color
     }
 
     public func drawLine(x1: Int, y1: Int, x2: Int, y2: Int, colorIndex: Int, style: LineBoxStyle) {
+        lock.lock()
+        defer { lock.unlock() }
+        let color = UInt8(clamping: colorIndex)
+        changeCount += 1
         switch style {
         case .filled:
-            fillRect(x1: x1, y1: y1, x2: x2, y2: y2, colorIndex: colorIndex)
+            let left = max(0, min(x1, x2))
+            let right = min(width - 1, max(x1, x2))
+            let top = max(0, min(y1, y2))
+            let bottom = min(height - 1, max(y1, y2))
+            guard left <= right, top <= bottom else { return }
+            for y in top...bottom {
+                for x in left...right { pages[activePage][y * width + x] = color }
+            }
         case .box:
-            // Outline only
-            drawLine(x1: x1, y1: y1, x2: x2, y2: y1, colorIndex: colorIndex, style: .none)
-            drawLine(x1: x2, y1: y1, x2: x2, y2: y2, colorIndex: colorIndex, style: .none)
-            drawLine(x1: x2, y1: y2, x2: x1, y2: y2, colorIndex: colorIndex, style: .none)
-            drawLine(x1: x1, y1: y2, x2: x1, y2: y1, colorIndex: colorIndex, style: .none)
+            strokeLine(x1, y1, x2, y1, color)
+            strokeLine(x2, y1, x2, y2, color)
+            strokeLine(x2, y2, x1, y2, color)
+            strokeLine(x1, y2, x1, y1, color)
         case .none:
-            var x = x1
-            var y = y1
-            let dx = abs(x2 - x1)
-            let dy = abs(y2 - y1)
-            let sx = x1 < x2 ? 1 : -1
-            let sy = y1 < y2 ? 1 : -1
-            var err = dx - dy
+            strokeLine(x1, y1, x2, y2, color)
+        }
+    }
 
-            while true {
-                pset(x: x, y: y, colorIndex: colorIndex)
-                if x == x2 && y == y2 { break }
-                let e2 = err * 2
-                if e2 > -dy {
-                    err -= dy
-                    x += sx
-                }
-                if e2 < dx {
-                    err += dx
-                    y += sy
-                }
+    private func strokeLine(_ x1: Int, _ y1: Int, _ x2: Int, _ y2: Int, _ color: UInt8) {
+        var x = x1
+        var y = y1
+        let dx = abs(x2 - x1)
+        let dy = abs(y2 - y1)
+        let sx = x1 < x2 ? 1 : -1
+        let sy = y1 < y2 ? 1 : -1
+        var error = dx - dy
+        while true {
+            plot(x, y, color)
+            if x == x2 && y == y2 { return }
+            let doubled = error * 2
+            if doubled > -dy {
+                error -= dy
+                x += sx
+            }
+            if doubled < dx {
+                error += dx
+                y += sy
             }
         }
     }
 
-    /// Backward-compatible wrapper used by older call sites.
-    public func drawLine(x1: Int, y1: Int, x2: Int, y2: Int, colorIndex: Int, boxed: Bool) {
-        drawLine(x1: x1, y1: y1, x2: x2, y2: y2, colorIndex: colorIndex, style: boxed ? .filled : .none)
-    }
-
-    public func drawCircle(cx: Int, cy: Int, radius: Int, colorIndex: Int) {
+    /// Angles are in radians, counterclockwise from the right. A negative angle also draws the
+    /// line from the center to that end of the arc, which is how QuickBASIC makes pie slices.
+    public func drawCircle(
+        cx: Int, cy: Int, radius: Int, colorIndex: Int,
+        start: Double? = nil, end: Double? = nil, aspect: Double? = nil
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let color = UInt8(clamping: colorIndex)
+        let radius = abs(radius)
+        changeCount += 1
         guard radius > 0 else {
-            pset(x: cx, y: cy, colorIndex: colorIndex)
+            plot(cx, cy, color)
             return
         }
-        var x = 0
-        var y = radius
-        var d = 3 - 2 * radius
-        while x <= y {
-            plotCirclePoints(cx: cx, cy: cy, x: x, y: y, color: colorIndex)
-            if d < 0 {
-                d += 4 * x + 6
-            } else {
-                d += 4 * (x - y) + 10
-                y -= 1
-            }
-            x += 1
+        let ratio = abs(aspect ?? defaultCircleAspect)
+        if start == nil, end == nil, ratio == 1 {
+            fullCircle(cx: cx, cy: cy, radius: radius, color: color)
+            return
         }
+
+        let radiusX = ratio > 1 ? Double(radius) / ratio : Double(radius)
+        let radiusY = ratio > 1 ? Double(radius) : Double(radius) * ratio
+        func position(_ angle: Double) -> (Int, Int) {
+            (cx + Int(rounding: radiusX * cos(angle)), cy - Int(rounding: radiusY * sin(angle)))
+        }
+        let from = abs(start ?? 0)
+        var to = abs(end ?? 2 * .pi)
+        if to < from { to += 2 * .pi }
+        guard from.isFinite, to.isFinite else { return }
+        let steps = max(12, min(4096, Int(rounding: Double(radius) * (to - from))))
+        var previous = position(from)
+        for step in 1...steps {
+            let next = position(from + (to - from) * Double(step) / Double(steps))
+            strokeLine(previous.0, previous.1, next.0, next.1, color)
+            previous = next
+        }
+        if let start, start < 0 {
+            let edge = position(from)
+            strokeLine(cx, cy, edge.0, edge.1, color)
+        }
+        if let end, end < 0 {
+            let edge = position(to)
+            strokeLine(cx, cy, edge.0, edge.1, color)
+        }
+    }
+
+    /// Makes circles look round in modes whose pixels are not square.
+    private var defaultCircleAspect: Double {
+        width == 320 ? 1 : displayAspect * Double(height) / Double(width)
     }
 
     public func paint(x: Int, y: Int, paintColor: Int, borderColor: Int?) {
-        guard x >= 0, y >= 0, x < width, y < height else { return }
-        let target = point(x: x, y: y)
-        if let border = borderColor, target == border { return }
-        if target == paintColor { return }
-        var stack: [(Int, Int)] = [(x, y)]
-        var visited = Set<Int>()
-        while let (cx, cy) = stack.popLast() {
-            guard cx >= 0, cy >= 0, cx < width, cy < height else { continue }
-            let key = cy * width + cx
-            if visited.contains(key) { continue }
-            visited.insert(key)
-            let current = point(x: cx, y: cy)
-            if let border = borderColor {
+        lock.lock()
+        defer { lock.unlock() }
+        guard contains(x, y) else { return }
+        let fill = UInt8(clamping: paintColor)
+        let border = borderColor.map { UInt8(clamping: $0) }
+        let target = pages[activePage][y * width + x]
+        if target == border || (border == nil && target == fill) { return }
+        changeCount += 1
+        var visited = [Bool](repeating: false, count: width * height)
+        var stack = [y * width + x]
+        while let index = stack.popLast() {
+            if visited[index] { continue }
+            visited[index] = true
+            let current = pages[activePage][index]
+            if let border {
                 if current == border { continue }
             } else if current != target {
                 continue
             }
-            pset(x: cx, y: cy, colorIndex: paintColor)
-            stack.append((cx + 1, cy))
-            stack.append((cx - 1, cy))
-            stack.append((cx, cy + 1))
-            stack.append((cx, cy - 1))
+            pages[activePage][index] = fill
+            let column = index % width
+            if column + 1 < width { stack.append(index + 1) }
+            if column > 0 { stack.append(index - 1) }
+            if index + width < visited.count { stack.append(index + width) }
+            if index >= width { stack.append(index - width) }
         }
     }
 
+    // MARK: - Sprites
+
+    public func getSprite(x1: Int, y1: Int, x2: Int, y2: Int, name: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let left = max(0, min(x1, x2))
+        let right = min(width - 1, max(x1, x2))
+        let top = max(0, min(y1, y2))
+        let bottom = min(height - 1, max(y1, y2))
+        guard left <= right, top <= bottom else { return }
+        var data: [UInt8] = []
+        for y in top...bottom {
+            data += pages[activePage][(y * width + left)...(y * width + right)]
+        }
+        sprites[name] = Sprite(width: right - left + 1, height: bottom - top + 1, pixels: data)
+    }
+
+    /// Returns false when nothing was stored under `name` with GET.
+    public func putSprite(x: Int, y: Int, name: String, mode: PutMode) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let sprite = sprites[name] else { return false }
+        changeCount += 1
+        let mask = UInt8(palette.count - 1)
+        for row in 0..<sprite.height {
+            for column in 0..<sprite.width where contains(x + column, y + row) {
+                let source = sprite.pixels[row * sprite.width + column]
+                let index = (y + row) * width + x + column
+                let current = pages[activePage][index]
+                pages[activePage][index] = switch mode {
+                case .pset: source
+                case .preset: ~source & mask
+                case .and: current & source
+                case .or: current | source
+                case .xor: current ^ source
+                }
+            }
+        }
+        return true
+    }
+
+    // MARK: - DRAW
+
     /// Executes a subset of QB DRAW macro language: U/D/L/R/E/F/G/H, M, B, N, C, A, S, numbers.
     public func drawMacro(_ command: String) {
+        lock.lock()
+        defer { lock.unlock() }
         var i = command.startIndex
         var noDrawNext = false
         var blankMove = false
@@ -343,15 +577,15 @@ public final class ScreenBuffer: @unchecked Sendable {
                 }
                 let (yVal, afterY) = readSignedNumber(command, from: i)
                 i = afterY
-                let nx = rel ? drawX + (xVal ?? 0) : (xVal ?? drawX)
-                let ny = rel ? drawY + (yVal ?? 0) : (yVal ?? drawY)
-                moveDraw(toX: nx, toY: ny, blank: blankMove, noDraw: noDrawNext)
+                let nx = rel ? lastX + (xVal ?? 0) : (xVal ?? lastX)
+                let ny = rel ? lastY + (yVal ?? 0) : (yVal ?? lastY)
+                moveDraw(toX: Self.clampToCanvas(nx), toY: Self.clampToCanvas(ny), blank: blankMove, noDraw: noDrawNext)
                 blankMove = false
                 noDrawNext = false
             case "U", "D", "L", "R", "E", "F", "G", "H":
                 let (n, next) = readNumber(command, from: i)
                 i = next
-                let dist = Int(Double(n ?? 1) * drawScale)
+                let dist = Int(rounding: Double(n ?? 1) * drawScale)
                 var dx = 0
                 var dy = 0
                 switch ch {
@@ -372,7 +606,7 @@ public final class ScreenBuffer: @unchecked Sendable {
                     dx = -dy
                     dy = tx
                 }
-                moveDraw(toX: drawX + dx, toY: drawY + dy, blank: blankMove, noDraw: noDrawNext)
+                moveDraw(toX: Self.clampToCanvas(lastX + dx), toY: Self.clampToCanvas(lastY + dy), blank: blankMove, noDraw: noDrawNext)
                 blankMove = false
                 noDrawNext = false
             default:
@@ -381,51 +615,14 @@ public final class ScreenBuffer: @unchecked Sendable {
         }
     }
 
-    public func getSprite(x1: Int, y1: Int, x2: Int, y2: Int, name: String) {
-        let left = max(0, min(x1, x2))
-        let right = min(width - 1, max(x1, x2))
-        let top = max(0, min(y1, y2))
-        let bottom = min(height - 1, max(y1, y2))
-        var data: [Int] = [right - left + 1, bottom - top + 1]
-        for y in top...bottom {
-            for x in left...right {
-                data.append(point(x: x, y: y))
-            }
-        }
-        sprites[name.uppercased()] = data
-    }
-
-    public func putSprite(x: Int, y: Int, name: String) {
-        guard let data = sprites[name.uppercased()], data.count >= 2 else { return }
-        let w = data[0]
-        let h = data[1]
-        var i = 2
-        for dy in 0..<h {
-            for dx in 0..<w {
-                if i < data.count {
-                    pset(x: x + dx, y: y + dy, colorIndex: data[i])
-                    i += 1
-                }
-            }
-        }
-    }
-
-    public func colorAt(index: Int) -> QBColor {
-        if case .vga256 = mode {
-            let clamped = max(0, min(index, 255))
-            return Self.vgaPalette[min(clamped, Self.vgaPalette.count - 1)]
-        }
-        let clamped = max(0, min(index, 15))
-        return Self.palette[clamped]
-    }
-
     private func moveDraw(toX: Int, toY: Int, blank: Bool, noDraw: Bool) {
         if !blank {
-            drawLine(x1: drawX, y1: drawY, x2: toX, y2: toY, colorIndex: foreground, style: .none)
+            strokeLine(lastX, lastY, toX, toY, UInt8(clamping: foreground))
+            changeCount += 1
         }
         if !noDraw {
-            drawX = toX
-            drawY = toY
+            lastX = toX
+            lastY = toY
         }
     }
 
@@ -452,68 +649,21 @@ public final class ScreenBuffer: @unchecked Sendable {
         return (n.map { $0 * sign }, next)
     }
 
-    private func resize(width: Int, height: Int) {
-        self.width = width
-        self.height = height
-        pixels = Array(repeating: colorAt(index: background), count: width * height)
-        pixelIndices = Array(repeating: background, count: width * height)
-        textCells = Array(repeating: " ", count: textCols * textRows)
-    }
-
-    private func scrollText() {
-        for row in 1..<textRows {
-            for col in 1...textCols {
-                let src = (row) * textCols + (col - 1)
-                let dst = (row - 1) * textCols + (col - 1)
-                textCells[dst] = textCells[src]
+    private func fullCircle(cx: Int, cy: Int, radius: Int, color: UInt8) {
+        var x = 0
+        var y = radius
+        var decision = 3 - 2 * radius
+        while x <= y {
+            for (dx, dy) in [(x, y), (-x, y), (x, -y), (-x, -y), (y, x), (-y, x), (y, -x), (-y, -x)] {
+                plot(cx + dx, cy + dy, color)
             }
-        }
-        for col in 1...textCols {
-            textCells[(textRows - 1) * textCols + (col - 1)] = " "
-        }
-        cursorRow = textRows
-    }
-
-    private func drawCharacter(_ char: Character, row: Int, col: Int) {
-        let charWidth = max(8, width / textCols)
-        let charHeight = max(12, height / textRows)
-        let x0 = (col - 1) * charWidth
-        let y0 = (row - 1) * charHeight
-        let color = colorAt(index: foreground)
-        for dy in 0..<charHeight {
-            for dx in 0..<charWidth {
-                if char == " " { continue }
-                let px = x0 + dx
-                let py = y0 + dy
-                if px < width && py < height {
-                    let idx = py * width + px
-                    pixels[idx] = color
-                    pixelIndices[idx] = foreground
-                }
+            if decision < 0 {
+                decision += 4 * x + 6
+            } else {
+                decision += 4 * (x - y) + 10
+                y -= 1
             }
+            x += 1
         }
-    }
-
-    private func fillRect(x1: Int, y1: Int, x2: Int, y2: Int, colorIndex: Int) {
-        let left = min(x1, x2)
-        let right = max(x1, x2)
-        let top = min(y1, y2)
-        let bottom = max(y1, y2)
-        for y in top...bottom {
-            for x in left...right {
-                pset(x: x, y: y, colorIndex: colorIndex)
-            }
-        }
-    }
-
-    private func plotCirclePoints(cx: Int, cy: Int, x: Int, y: Int, color: Int) {
-        pset(x: cx + x, y: cy + y, colorIndex: color)
-        pset(x: cx - x, y: cy + y, colorIndex: color)
-        pset(x: cx + x, y: cy - y, colorIndex: color)
-        pset(x: cx - x, y: cy - y, colorIndex: color)
-        pset(x: cx + y, y: cy + x, colorIndex: color)
-        pset(x: cx - y, y: cy + x, colorIndex: color)
-        pset(x: cx + y, y: cy - x, colorIndex: color)
-        pset(x: cx - y, y: cy - x, colorIndex: color)
     }
 }

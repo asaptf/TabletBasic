@@ -50,7 +50,7 @@ enum ProcedureExtractor {
             let trimmed = line.text.trimmingCharacters(in: .whitespaces)
             let upper = trimmed.uppercased()
             guard upper.hasPrefix("SUB ") || upper.hasPrefix("FUNCTION ") else { continue }
-            let tokens = tokenize(trimmed)
+            let tokens = Lexer.lineTokens(trimmed)
             guard tokens.count >= 2 else { continue }
             if case .identifier(let rawName) = tokens[1].kind {
                 let (name, _) = splitTypeSuffix(rawName)
@@ -71,12 +71,13 @@ enum ProcedureExtractor {
     ) throws -> (ProcedureDef, Int) {
         let headerLine = lines[start]
         let header = headerLine.text.trimmingCharacters(in: .whitespaces)
-        let headerTokens = tokenize(header)
+        let headerTokens = Lexer.lineTokens(header, sourceLine: headerLine.sourceLine)
         var parser = ProcedureHeaderParser(tokens: headerTokens, sourceLine: headerLine.sourceLine)
         let headerInfo = try parser.parse()
 
         var bodyLines: [PhysicalLine] = []
         var index = start + 1
+        var isClosed = false
 
         while index < lines.count {
             let line = lines[index]
@@ -88,17 +89,20 @@ enum ProcedureExtractor {
             }
 
             let upper = trimmed.uppercased()
-            if upper.hasPrefix("END SUB") || upper == "ENDSUB" {
+            if upper.hasPrefix("END SUB") || upper == "ENDSUB"
+                || upper.hasPrefix("END FUNCTION") || upper == "ENDFUNCTION" {
                 index += 1
-                break
-            }
-            if upper.hasPrefix("END FUNCTION") || upper == "ENDFUNCTION" {
-                index += 1
+                isClosed = true
                 break
             }
 
             bodyLines.append(line)
             index += 1
+        }
+
+        guard isClosed else {
+            let keyword = headerInfo.kind == .sub ? "SUB" : "FUNCTION"
+            throw QBError.syntax("\(keyword) without END \(keyword) at line \(headerLine.sourceLine)")
         }
 
         var bodyParser = ProgramParser()
@@ -116,15 +120,6 @@ enum ProcedureExtractor {
             sourceLine: headerLine.sourceLine
         )
         return (procedure, index - start)
-    }
-
-    private static func tokenize(_ source: String) -> [Token] {
-        var lexer = Lexer(source: source)
-        return lexer.tokenize().filter { token in
-            if case .newline = token.kind { return false }
-            if case .eof = token.kind { return false }
-            return true
-        }
     }
 }
 
@@ -175,8 +170,20 @@ private struct ProcedureHeaderParser {
                         throw QBError.syntax("Expected parameter name at line \(sourceLine)")
                     }
                     advance()
-                    let (paramName, paramType) = splitTypeSuffix(rawParam)
-                    params.append(ProcedureParam(name: paramName, type: paramType))
+                    var (paramName, paramType) = splitTypeSuffix(rawParam)
+                    var isArray = false
+                    if match(.lparen) {
+                        try consume(.rparen, message: "Expected ')' after array parameter")
+                        isArray = true
+                    }
+                    if match(.keyword(.as)) {
+                        guard let typeToken = peek(), let named = QBType(typeToken: typeToken) else {
+                            throw QBError.syntax("Expected type after AS at line \(sourceLine)")
+                        }
+                        advance()
+                        paramType = named
+                    }
+                    params.append(ProcedureParam(name: paramName, type: paramType, isArray: isArray))
                 } while match(.comma)
             }
             try consume(.rparen, message: "Expected ')' after parameter list")

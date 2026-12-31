@@ -6,15 +6,16 @@ public final class Executor: @unchecked Sendable {
     public weak var output: QBOutputHandler?
     public var input: QBInputHandler?
 
-    private var returnStack: [Int] = []
-    private var forStack: [ForFrame] = []
-    private var whileStack: [Int] = []
-    private var doStack: [DoFrame] = []
-    private var procedures: [String: ProcedureDef] = [:]
-    private var typeDefs: [String: TypeDef] = [:]
-    private var activeFunctionName: String?
-    private var functionReturnValue: QBValue?
-    private var activeProcedureName: String?
+    private var procedures: [String: CompiledProcedure] = [:]
+    private var frame = Frame(code: CompiledCode(ops: [], loopCount: 0, selectCount: 0), procedure: nil)
+    private var stepCount = 0
+
+    /// Stops runaway programs, for example when checking a learner's answer. Nil means no limit.
+    public var stepLimit: Int?
+    /// Tests and lesson checks turn this off so SLEEP does not wait.
+    public var isSleepEnabled = true
+
+    private static let maximumCallDepth = 500
 
     // Control / debug
     public var shouldStop = false
@@ -119,517 +120,476 @@ public final class Executor: @unchecked Sendable {
     }
 
     public func execute(program: ParsedProgram) async throws {
-        procedures = program.procedures
-        typeDefs = program.typeDefs
-        environment.registerTypes(typeDefs)
+        environment.registerTypes(program.typeDefs)
         // Drop sticky resume from a prior stop/resume that arrived while not paused
         resetDebugControlState()
-        returnStack = []
-        forStack = []
-        whileStack = []
-        doStack = []
-        try await preloadData(from: program)
+        stepCount = 0
+        defer { environment.fileStore.closeAll() }
+
+        let main = try ProgramCompiler.compile(program.lines)
+        procedures = try program.procedures.mapValues {
+            CompiledProcedure(definition: $0, code: try ProgramCompiler.compile($0.body).code)
+        }
+        var dataValues: [QBValue] = []
+        for item in main.data.items {
+            dataValues.append(try await evaluate(item))
+        }
+        environment.loadData(dataValues, lineStarts: main.data.lineStarts, labelStarts: main.data.labelStarts)
+
+        do {
+            try await run(Frame(code: main.code, procedure: nil))
+        } catch QBError.endProgram, QBError.stopProgram {
+            return
+        }
+    }
+
+    /// Runs the main program or one procedure call until it falls off the end.
+    private func run(_ newFrame: Frame) async throws {
+        let caller = frame
+        frame = newFrame
+        defer { frame = caller }
+
+        let ops = newFrame.code.ops
         var pc = 0
-        while pc < program.lines.count {
-            if shouldStop {
-                throw QBError.programStopped
-            }
-            let line = program.lines[pc]
-            currentSourceLine = line.sourceLine
-            if debugEnabled {
-                if breakpoints.contains(line.sourceLine) || stepMode {
-                    await waitForDebugPause(reason: stepMode ? "step" : "breakpoint")
-                    if shouldStop { throw QBError.programStopped }
-                }
-            }
-            do {
-                let jump = try await executeLine(line, program: program, at: pc)
-                if let jump {
-                    if jump == -1 { return }
-                    if let nextPC = resolveJump(jump, in: program) {
-                        pc = nextPC
-                        continue
-                    }
-                    throw QBError.runtime("Line \(jump) not found")
-                }
-                pc += 1
-            } catch QBError.endProgram, QBError.stopProgram {
-                return
-            } catch QBError.breakLoop {
-                pc = try skipToNext(program: program, from: pc, keyword: .next)
-            } catch QBError.breakDo {
-                pc = try skipToNext(program: program, from: pc, keyword: .loop)
-            } catch QBError.breakWhile {
-                pc = try skipToNext(program: program, from: pc, keyword: .wend)
-            }
-        }
-        environment.fileStore.closeAll()
-    }
-
-    private func executeLine(_ line: ProgramLine, program: ParsedProgram, at pc: Int) async throws -> Int? {
-        for statement in line.statements {
+        while pc < ops.count {
             if shouldStop { throw QBError.programStopped }
-            if let jump = try await executeStatement(statement, program: program, at: pc) {
-                return jump
+            if let stepLimit {
+                stepCount += 1
+                if stepCount > stepLimit {
+                    throw QBError.runtime("The program did not finish. Check for a loop that never ends")
+                }
             }
+            let op = ops[pc]
+            currentSourceLine = op.sourceLine
+            if debugEnabled, op.startsLine, stepMode || breakpoints.contains(op.sourceLine) {
+                await waitForDebugPause(reason: stepMode ? "step" : "breakpoint")
+                if shouldStop { throw QBError.programStopped }
+            }
+            pc = try await perform(op.kind, at: pc)
         }
-        return nil
     }
 
-    private func executeStatement(_ statement: Statement, program: ParsedProgram, at pc: Int) async throws -> Int? {
+    /// Executes one op and returns the index of the next one.
+    private func perform(_ op: OpKind, at pc: Int) async throws -> Int {
+        switch op {
+        case .statement(let statement):
+            try await executeStatement(statement)
+
+        case .jump(let target):
+            return target
+
+        case .jumpUnless(let condition, let target):
+            return try await evaluate(condition).asBool ? pc + 1 : target
+
+        case .forInit(let loop, let exit):
+            let start = try await evaluate(loop.start).asDouble
+            let end = try await evaluate(loop.end).asDouble
+            let step = if let expr = loop.step { try await evaluate(expr).asDouble } else { 1.0 }
+            try environment.setVariable(loop.variable, value: .from(start, type: loop.type), type: loop.type)
+            frame.loops[loop.slot] = LoopState(end: end, step: step)
+            return Self.isInRange(start, end: end, step: step) ? pc + 1 : exit
+
+        case .forNext(let loop, let body):
+            guard let state = frame.loops[loop.slot] else {
+                throw QBError.runtime("NEXT without FOR")
+            }
+            let next = try environment.getVariable(loop.variable).asDouble + state.step
+            try environment.setVariable(loop.variable, value: .from(next, type: loop.type), type: loop.type)
+            return Self.isInRange(next, end: state.end, step: state.step) ? body : pc + 1
+
+        case .selectBegin(let selector, let slot):
+            frame.selectors[slot] = try await evaluate(selector)
+
+        case .caseTest(let tests, let slot, let miss):
+            guard let selector = frame.selectors[slot] else {
+                throw QBError.runtime("CASE without SELECT CASE")
+            }
+            for test in tests where try await matches(test, selector) {
+                return pc + 1
+            }
+            return miss
+
+        case .gosub(let target):
+            try pushReturn(pc + 1)
+            return target
+
+        case .onJump(let expr, let targets, let isGosub):
+            let choice = try await evaluate(expr).asInt
+            guard choice >= 1, choice <= targets.count else { break }
+            if isGosub { try pushReturn(pc + 1) }
+            return targets[choice - 1]
+
+        case .returnFromGosub:
+            guard let target = frame.returnStack.popLast() else {
+                throw QBError.runtime("RETURN without GOSUB")
+            }
+            return target
+        }
+        return pc + 1
+    }
+
+    private static func isInRange(_ value: Double, end: Double, step: Double) -> Bool {
+        step >= 0 ? value <= end : value >= end
+    }
+
+    private func pushReturn(_ pc: Int) throws {
+        guard frame.returnStack.count < 10_000 else {
+            throw QBError.runtime("Out of stack space: GOSUB without RETURN")
+        }
+        frame.returnStack.append(pc)
+    }
+
+    private func matches(_ test: CaseTest, _ selector: QBValue) async throws -> Bool {
+        switch test {
+        case .value(let expr):
+            return try Self.compare(.eq, selector, try await evaluate(expr))
+        case .range(let low, let high):
+            let aboveLow = try Self.compare(.ge, selector, try await evaluate(low))
+            let belowHigh = try Self.compare(.le, selector, try await evaluate(high))
+            return aboveLow && belowHigh
+        case .compare(let op, let expr):
+            return try Self.compare(op, selector, try await evaluate(expr))
+        }
+    }
+
+    private func executeStatement(_ statement: Statement) async throws {
         switch statement {
-        case .rem, .label, .declare, .typeDef:
-            return nil
+        case .rem, .declare, .typeDef:
+            break
         case .print(let items):
             try await executePrint(items)
         case .printUsing(let format, let values):
-            try await executePrintUsing(format: format, values: values)
-        case .input(let prompts, let vars):
-            try await executeInput(prompts: prompts, variables: vars)
+            try await executePrintUsing(format: try await evaluate(format).asString, values: values)
+        case .input(let prompts, let variables):
+            try await executeInput(prompt: prompts.last ?? "? ", variables: variables ?? [])
         case .lineInput(let prompt, let target):
-            if let prompt {
-                output?.write(prompt)
-            }
-            let response = try await input?.prompt(prompt ?? "? ") ?? ""
-            try await assign(target, value: .string(response))
+            try await assign(target, value: .string(try await readLine(prompt: prompt ?? "? ")))
         case .letStmt(let target, let value), .assign(let target, let value):
             try await assign(target, value: try await evaluate(value))
-        case .ifStmt(let condition, let thenBranch, let elseBranch):
-            if try await evaluate(condition).asBool {
-                return try await executeBlock(thenBranch, program: program, at: pc)
-            } else if let elseBranch {
-                return try await executeBlock(elseBranch, program: program, at: pc)
-            }
-        case .forLoop(let name, let type, let start, let end, let step, _):
-            let startVal = try await evaluate(start).asDouble
-            let endVal = try await evaluate(end).asDouble
-            let stepVal: Double
-            if let step {
-                stepVal = try await evaluate(step).asDouble
-            } else {
-                stepVal = 1
-            }
-            try environment.setVariable(name, value: QBValue.from(startVal, type: type), type: type)
-            forStack.append(ForFrame(name: name, type: type, end: endVal, step: stepVal, linePC: pc))
-        case .next(let name):
-            guard var frame = forStack.popLast() else {
-                throw QBError.runtime("NEXT without FOR")
-            }
-            if let name, name != frame.name {
-                forStack.append(frame)
-                throw QBError.runtime("NEXT variable mismatch")
-            }
-            let current = try environment.getVariable(frame.name).asDouble
-            let next = current + frame.step
-            let shouldContinue = frame.step > 0 ? next <= frame.end : next >= frame.end
-            if shouldContinue {
-                try environment.setVariable(frame.name, value: QBValue.from(next, type: frame.type), type: frame.type)
-                forStack.append(frame)
-                let nextPC = frame.linePC + 1
-                if nextPC < program.lines.count {
-                    return program.lines[nextPC].lineNumber ?? nextPC
-                }
-            }
-        case .whileLoop(let condition, _):
-            if try await evaluate(condition).asBool {
-                whileStack.append(pc)
-            } else {
-                return try skipWhileEnd(program: program, from: pc)
-            }
-        case .wend:
-            guard let startPC = whileStack.popLast() else {
-                throw QBError.runtime("WEND without WHILE")
-            }
-            let startLine = program.lines[startPC]
-            if case .whileLoop(let condition, _) = startLine.statements.first {
-                if try await evaluate(condition).asBool {
-                    whileStack.append(startPC)
-                    return startLine.lineNumber ?? startPC
-                }
-            }
-        case .doLoop(let mode, _, _):
-            doStack.append(DoFrame(mode: mode, linePC: pc))
-            if case .until(let expr) = mode {
-                if try await evaluate(expr).asBool {
-                    return try skipToNext(program: program, from: pc, keyword: .loop)
-                }
-            }
-            if case .while(let expr) = mode {
-                let whileReady = try await evaluate(expr).asBool
-                if !whileReady {
-                    return try skipToNext(program: program, from: pc, keyword: .loop)
-                }
-            }
-        case .loop(let bottomMode):
-            guard let frame = doStack.popLast() else {
-                throw QBError.runtime("LOOP without DO")
-            }
-            let startLine = program.lines[frame.linePC]
-            let startTarget = startLine.lineNumber ?? frame.linePC
-            let continueLoop: Bool
-            if let bottomMode {
-                switch bottomMode {
-                case .until(let expr):
-                    continueLoop = !(try await evaluate(expr).asBool)
-                case .while(let expr):
-                    continueLoop = try await evaluate(expr).asBool
-                case .top, .bottom:
-                    continueLoop = true
-                }
-            } else if case .doLoop(let doMode, _, _) = startLine.statements.first {
-                switch doMode {
-                case .until(let expr):
-                    continueLoop = !(try await evaluate(expr).asBool)
-                case .while(let expr):
-                    continueLoop = try await evaluate(expr).asBool
-                case .top, .bottom:
-                    continueLoop = true
-                }
-            } else {
-                continueLoop = true
-            }
-            if continueLoop {
-                doStack.append(frame)
-                return startTarget
-            }
-        case .exitFor:
-            throw QBError.breakLoop
-        case .exitDo:
-            _ = doStack.popLast()
-            throw QBError.breakDo
-        case .exitWhile:
-            _ = whileStack.popLast()
-            throw QBError.breakWhile
-        case .goto(let target):
-            return try resolveTarget(target, program: program)
-        case .gosub(let target):
-            returnStack.append(pc + 1)
-            return try resolveTarget(target, program: program)
-        case .return:
-            guard let returnPC = returnStack.popLast() else {
-                throw QBError.runtime("RETURN without GOSUB")
-            }
-            if returnPC < program.lines.count {
-                return program.lines[returnPC].lineNumber ?? returnPC
-            }
         case .end:
             throw QBError.endProgram
         case .stop:
             throw QBError.stopProgram
-        case .dim(let name, let type, let bounds):
-            try await dimensionArray(name: name, type: type, bounds: bounds)
-        case .dimAs(let name, let type, let bounds):
-            if bounds.isEmpty {
-                if case .userType(let typeName) = type {
-                    let record = try environment.makeRecord(typeName: typeName)
-                    try environment.setVariable(name, value: record, type: type)
-                } else {
-                    try environment.setVariable(name, value: defaultValue(for: type), type: type)
-                }
-            } else {
-                try await dimensionArray(name: name, type: type, bounds: bounds)
+        case .dim(let items, let shared):
+            for item in items {
+                try await dimension(item, shared: shared)
             }
+        case .erase(let names):
+            names.forEach(environment.eraseArray)
         case .defType(let type, let start, let end):
-            let startChar = Character(start)
-            let endChar = Character(end ?? start)
-            environment.setDefaultType(type, from: startChar, to: endChar)
-        case .data:
-            return nil
-        case .read(let vars):
-            for variable in vars {
-                let value = try environment.readNext()
-                try await assign(variable, value: value)
+            environment.setDefaultType(type, from: Character(String(start.prefix(1))), to: Character(String((end ?? start).prefix(1))))
+        case .read(let variables):
+            for variable in variables {
+                try await assign(variable, value: try environment.readNext())
             }
-        case .restore(let line):
-            if let line {
-                environment.restoreToLine(try await evaluate(line).asInt)
-            } else {
-                environment.restore(pointer: 0)
-            }
-        case .onGoto(let expr, let targets):
-            let index = try await evaluate(expr).asInt
-            if index >= 1 && index <= targets.count {
-                return try resolveTarget(targets[index - 1], program: program)
-            }
-        case .onGosub(let expr, let targets):
-            let index = try await evaluate(expr).asInt
-            if index >= 1 && index <= targets.count {
-                returnStack.append(pc + 1)
-                return try resolveTarget(targets[index - 1], program: program)
-            }
+        case .restore(let target):
+            try environment.restore(to: target)
         case .randomize(let seed):
             if let seed {
                 environment.seedRandom(try await evaluate(seed).asInt)
             } else {
                 environment.seedRandom()
             }
-        case .cls:
-            screen.cls()
-        case .screen(let mode, let color, let ap):
-            let modeVal = try await evaluate(mode).asInt
-            let colorVal = color != nil ? try await evaluate(color!).asInt : 0
-            let apVal = ap != nil ? try await evaluate(ap!).asInt : 0
-            screen.setScreen(modeValue: modeVal, colorSwitch: colorVal, ap: apVal)
-        case .color(let fg, let bg, _):
-            let fgVal = try await evaluate(fg).asInt
-            let bgVal = bg != nil ? try await evaluate(bg!).asInt : nil
-            screen.setColor(foreground: fgVal, background: bgVal)
-        case .locate(let row, let col):
-            let r = try await evaluate(row).asInt
-            let c = col != nil ? try await evaluate(col!).asInt : screen.cursorCol
-            screen.locate(row: r, col: c)
-        case .pset(let x, let y, let color):
-            let px = try await evaluate(x).asInt
-            let py = try await evaluate(y).asInt
-            let c = color != nil ? try await evaluate(color!).asInt : screen.foreground
-            screen.pset(x: px, y: py, colorIndex: c)
-        case .preset(let x, let y, let color):
-            let px = try await evaluate(x).asInt
-            let py = try await evaluate(y).asInt
-            let c = color != nil ? try await evaluate(color!).asInt : screen.background
-            screen.preset(x: px, y: py, colorIndex: c)
-        case .line(let x1, let y1, let x2, let y2, let color, let style):
-            let fx = try await evaluate(x1).asInt
-            let fy = try await evaluate(y1).asInt
-            let c = color != nil ? try await evaluate(color!).asInt : screen.foreground
-            if let x2, let y2 {
-                let tx = try await evaluate(x2).asInt
-                let ty = try await evaluate(y2).asInt
-                screen.drawLine(x1: fx, y1: fy, x2: tx, y2: ty, colorIndex: c, style: style)
-            }
-        case .circle(let x, let y, let radius, let color, _, _):
-            let cx = try await evaluate(x).asInt
-            let cy = try await evaluate(y).asInt
-            let r = try await evaluate(radius).asInt
-            let c = color != nil ? try await evaluate(color!).asInt : screen.foreground
-            screen.drawCircle(cx: cx, cy: cy, radius: r, colorIndex: c)
-        case .paint(let x, let y, let paintColor, let border):
-            let px = try await evaluate(x).asInt
-            let py = try await evaluate(y).asInt
-            let pc = paintColor != nil ? try await evaluate(paintColor!).asInt : screen.foreground
-            let bc = border != nil ? try await evaluate(border!).asInt : nil
-            screen.paint(x: px, y: py, paintColor: pc, borderColor: bc)
-        case .draw(let expr):
-            let cmd = try await evaluate(expr).asString
-            screen.drawMacro(cmd)
-        case .getSprite(let x1, let y1, let x2, let y2, let name):
-            screen.getSprite(
-                x1: try await evaluate(x1).asInt,
-                y1: try await evaluate(y1).asInt,
-                x2: try await evaluate(x2).asInt,
-                y2: try await evaluate(y2).asInt,
-                name: name
-            )
-        case .putSprite(let x, let y, let name):
-            screen.putSprite(x: try await evaluate(x).asInt, y: try await evaluate(y).asInt, name: name)
         case .constDecl(let items):
-            for (name, type, expr) in items {
-                let value = try await evaluate(expr)
-                try environment.defineConstant(name, value: value)
-                _ = type
+            for (name, _, expr) in items {
+                try environment.defineConstant(name, value: try await evaluate(expr))
             }
         case .swap(let a, let b):
-            let va = try await evaluate(a)
-            let vb = try await evaluate(b)
-            try await assign(a, value: vb)
-            try await assign(b, value: va)
+            let first = try await evaluate(a)
+            let second = try await evaluate(b)
+            try await assign(a, value: second)
+            try await assign(b, value: first)
         case .optionBase(let base):
             environment.optionBase = base
-        case .midAssign(let target, let startExpr, let lenExpr, let valueExpr):
-            guard case .variable(let name, _) = target else {
-                throw QBError.runtime("MID$ assignment requires a string variable")
-            }
-            var s = try environment.getVariable(name).asString
-            let start = max(1, try await evaluate(startExpr).asInt)
-            let replacement = try await evaluate(valueExpr).asString
-            let length = lenExpr != nil ? try await evaluate(lenExpr!).asInt : replacement.count
-            let offset = start - 1
-            if offset >= s.count {
-                s += replacement
-            } else {
-                let end = min(s.count, offset + max(0, length))
-                let prefix = String(s.prefix(offset))
-                let suffix = String(s.dropFirst(end))
-                let mid = String(replacement.prefix(max(0, length)))
-                s = prefix + mid + suffix
-            }
-            try environment.setVariable(name, value: .string(s), type: .string)
-        case .open(let path, let mode, let handle):
-            try environment.fileStore.open(path: path, mode: mode, handle: handle)
-        case .close(let handles):
-            if let handles {
-                for h in handles { try environment.fileStore.close(h) }
-            } else {
-                try environment.fileStore.close(nil)
-            }
-        case .printHash(let handle, let items):
-            var line = ""
-            var needSemi = false
-            for item in items {
-                switch item {
-                case .expression(let expr):
-                    line += formatPrintValue(try await evaluate(expr))
-                    needSemi = false
-                case .separator(.semicolon):
-                    needSemi = true
-                case .separator(.comma):
-                    line += ","
-                    needSemi = true
-                case .tab, .spc, .using:
-                    break
-                }
-            }
-            try environment.fileStore.printHash(handle, text: line, newline: !needSemi)
-        case .inputHash(let handle, let vars):
-            for variable in vars {
-                let response = try environment.fileStore.inputHash(handle)
-                try await assign(variable, value: inputValue(response, for: variable))
-            }
-        case .lineInputHash(let handle, let target):
-            let response = try environment.fileStore.lineInputHash(handle)
-            try await assign(target, value: .string(response))
+        case .midAssign(let target, let start, let length, let value):
+            try await executeMidAssign(target, start: start, length: length, value: value)
         case .shared(let names):
-            for name in names {
-                environment.bindShared(name)
-            }
+            names.forEach(environment.bindShared)
         case .static(let names):
-            let proc = activeProcedureName ?? "_MAIN"
+            guard let procedure = frame.procedure else { break }
             for name in names {
-                let type = environment.defaultType(for: name)
-                environment.bindStatic(procedure: proc, name: name, type: type)
-            }
-        case .selectCase(let expr, let clauses):
-            let value = try await evaluate(expr)
-            for clause in clauses {
-                if try await clauseMatches(clause, value: value) {
-                    if let jump = try await executeBlock(clause.statements, program: program, at: pc) {
-                        return jump
-                    }
-                    break
-                }
+                environment.bindStatic(procedure: procedure.name, name: name)
             }
         case .beep:
             output?.beep()
         case .sleep(let duration):
-            let seconds = try await evaluate(duration).asDouble
-            let nanos = UInt64(max(0, seconds) * 1_000_000_000)
-            // Poll stop while sleeping in short slices
-            var remaining = nanos
-            while remaining > 0 {
-                if shouldStop { throw QBError.programStopped }
-                let slice = min(remaining, 50_000_000)
-                try await Task.sleep(nanoseconds: slice)
-                remaining -= slice
-            }
+            try await executeSleep(duration)
         case .callProcedure(let name, let args):
-            try await invokeProcedure(name, args: args)
+            guard let procedure = procedures[name] else {
+                throw QBError.runtime("Unknown procedure \(name)")
+            }
+            _ = try await call(procedure, args: args)
         case .exitSub:
             throw QBError.exitSub
         case .exitFunction:
             throw QBError.exitFunction
-        }
-        return nil
-    }
 
-    private func dimensionArray(name: String, type: QBType, bounds: [Expr]) async throws {
-        var parsedBounds: [Int] = []
-        for bound in bounds {
-            if case .function("__BOUNDS__", let args) = bound, args.count == 2 {
-                parsedBounds.append(try await evaluate(args[0]).asInt)
-                parsedBounds.append(try await evaluate(args[1]).asInt)
-            } else {
-                let upper = try await evaluate(bound).asInt
-                parsedBounds.append(environment.optionBase)
-                parsedBounds.append(upper)
-            }
-        }
-        try environment.dimension(name, type: type, bounds: parsedBounds)
-    }
+        case .open, .close, .printHash, .inputHash, .lineInputHash:
+            try await executeFileStatement(statement)
 
-    private func resolveTarget(_ target: JumpTarget, program: ParsedProgram) throws -> Int {
-        switch target {
-        case .lineNumber(let line):
-            return line
-        case .label(let name):
-            guard let pc = program.labelIndex[name.uppercased()] else {
-                throw QBError.runtime("Label \(name) not found")
-            }
-            // Return a synthetic marker: negative encoding of pc+1, resolved specially
-            // Better: store line number if present, else use resolve via special path
-            if let lineNum = program.lines[pc].lineNumber {
-                return lineNum
-            }
-            // Encode pc as large negative-ish: we use resolveJumpLabel
-            return -(pc + 1)
+        case .cls, .screen, .color, .locate, .pset, .preset, .line, .circle, .paint, .draw,
+             .getSprite, .putSprite, .palette, .window, .pcopy:
+            try await executeScreenStatement(statement)
+
+        case .ifStmt, .forLoop, .next, .whileLoop, .wend, .doLoop, .loop, .exitFor, .exitDo, .exitWhile,
+             .goto, .gosub, .return, .onGoto, .onGosub, .selectCase, .label, .data, .lineMark:
+            assertionFailure("Control flow is compiled into ops")
         }
     }
 
-    private func invokeProcedure(_ name: String, args: [Expr]) async throws {
-        guard let proc = procedures[name.uppercased()] else {
-            throw QBError.runtime("Unknown procedure \(name)")
-        }
-        if proc.kind == .function {
-            _ = try await runUserFunction(proc, args: args)
-            return
-        }
-        try await runProcedureBody(proc, args: args)
-    }
+    // MARK: - Files
 
-    private func runUserFunction(_ proc: ProcedureDef, args: [Expr]) async throws -> QBValue {
-        functionReturnValue = nil
-        activeFunctionName = proc.name
-        defer { activeFunctionName = nil }
-        try await runProcedureBody(proc, args: args)
-        if let ret = functionReturnValue {
-            return ret
-        }
-        return defaultQBValue(for: proc.returnType)
-    }
-
-    private func runProcedureBody(_ proc: ProcedureDef, args: [Expr]) async throws {
-        let previous = activeProcedureName
-        activeProcedureName = proc.name
-        defer { activeProcedureName = previous }
-        environment.pushScope()
-        defer { environment.popScope() }
-        try await bindProcedureArgs(proc.params, args: args)
-
-        let context = ParsedProgram(lines: proc.body, procedures: procedures, typeDefs: typeDefs)
-        do {
-            for (idx, line) in proc.body.enumerated() {
-                if shouldStop { throw QBError.programStopped }
-                if let jump = try await executeLine(line, program: context, at: idx) {
-                    if jump == -1 { return }
+    private func executeFileStatement(_ statement: Statement) async throws {
+        let files = environment.fileStore
+        switch statement {
+        case .open(let path, let mode, let handle):
+            try files.open(path: path, mode: mode, handle: handle)
+        case .close(let handles):
+            guard let handles else { return try files.close(nil) }
+            for handle in handles { try files.close(handle) }
+        case .printHash(let handle, let items):
+            var line = ""
+            var endsLine = true
+            for item in items {
+                switch item {
+                case .expression(let expr):
+                    line += try await evaluate(expr).asString
+                    endsLine = true
+                case .separator(let separator):
+                    if separator == .comma { line += "," }
+                    endsLine = false
+                case .tab, .spc, .using:
+                    break
                 }
             }
-        } catch QBError.exitSub where proc.kind == .sub {
-            return
-        } catch QBError.exitFunction where proc.kind == .function {
-            return
+            try files.printHash(handle, text: line, newline: endsLine)
+        case .inputHash(let handle, let variables):
+            for variable in variables {
+                try await assign(variable, value: inputValue(try files.inputHash(handle), for: variable))
+            }
+        case .lineInputHash(let handle, let target):
+            try await assign(target, value: .string(try files.lineInputHash(handle)))
+        default:
+            break
         }
     }
 
-    private func bindProcedureArgs(_ params: [ProcedureParam], args: [Expr]) async throws {
-        guard params.count == args.count else {
-            throw QBError.runtime("Argument count mismatch: expected \(params.count), got \(args.count)")
-        }
-        for (param, arg) in zip(params, args) {
-            if case .variable(let varName, _) = arg {
-                environment.bindParameter(name: param.name, type: param.type, aliasTo: varName)
-            } else {
-                let value = try await evaluate(arg)
-                environment.bindParameter(name: param.name, type: param.type, value: value)
+    // MARK: - Screen
+
+    private func executeScreenStatement(_ statement: Statement) async throws {
+        switch statement {
+        case .cls:
+            screen.cls()
+        case .screen(let args):
+            let values = try await evaluateOptional(args)
+            guard let mode = values.first ?? nil else {
+                throw QBError.runtime("SCREEN needs a mode number")
             }
+            let activePage = values.count > 2 ? values[2] : nil
+            let visiblePage = values.count > 3 ? values[3] : nil
+            guard screen.setScreen(modeValue: mode, activePage: activePage, visiblePage: visiblePage) else {
+                throw QBError.runtime("SCREEN \(mode) is not available. Try 0, 1, 2, 7, 8, 9, 12 or 13")
+            }
+        case .color(let foreground, let background):
+            let values = try await evaluateOptional([foreground, background])
+            screen.setColor(foreground: values[0], background: values[1])
+        case .locate(let row, let column):
+            let values = try await evaluateOptional([row, column])
+            screen.locate(row: values[0], col: values[1])
+        case .pset(let point, let color):
+            let (x, y) = try await pixel(point)
+            screen.pset(x: x, y: y, colorIndex: try await colorIndex(color))
+            screen.moveTo(x: x, y: y)
+        case .preset(let point, let color):
+            let (x, y) = try await pixel(point)
+            screen.pset(x: x, y: y, colorIndex: try await colorIndex(color, default: screen.background))
+            screen.moveTo(x: x, y: y)
+        case .line(let from, let to, let color, let style):
+            var start = screen.lastPoint
+            if let from {
+                start = try await pixel(from)
+                screen.moveTo(x: start.x, y: start.y)
+            }
+            let end = try await pixel(to)
+            screen.drawLine(
+                x1: start.x, y1: start.y, x2: end.x, y2: end.y,
+                colorIndex: try await colorIndex(color), style: style
+            )
+            screen.moveTo(x: end.x, y: end.y)
+        case .circle(let center, let radius, let color, let start, let end, let aspect):
+            let (x, y) = try await pixel(center)
+            screen.drawCircle(
+                cx: x, cy: y,
+                radius: screen.pixelLength(try await evaluate(radius).asDouble),
+                colorIndex: try await colorIndex(color),
+                start: try await evaluateIfPresent(start)?.asDouble,
+                end: try await evaluateIfPresent(end)?.asDouble,
+                aspect: try await evaluateIfPresent(aspect)?.asDouble
+            )
+            screen.moveTo(x: x, y: y)
+        case .paint(let point, let color, let border):
+            let (x, y) = try await pixel(point)
+            screen.paint(
+                x: x, y: y,
+                paintColor: try await colorIndex(color),
+                borderColor: try await evaluateIfPresent(border)?.asInt
+            )
+        case .draw(let command):
+            screen.drawMacro(try await evaluate(command).asString)
+        case .getSprite(let from, let to, let name):
+            let start = try await pixel(from)
+            screen.moveTo(x: start.x, y: start.y)
+            let end = try await pixel(to)
+            screen.getSprite(x1: start.x, y1: start.y, x2: end.x, y2: end.y, name: name)
+        case .putSprite(let point, let name, let mode):
+            let (x, y) = try await pixel(point)
+            guard screen.putSprite(x: x, y: y, name: name, mode: mode) else {
+                throw QBError.runtime("PUT needs a picture saved with GET in \(name)")
+            }
+        case .palette(let attribute, let color):
+            guard let attribute, let color else { return screen.resetPalette() }
+            screen.setPalette(
+                attribute: try await evaluate(attribute).asInt,
+                color: try await evaluate(color).asInt
+            )
+        case .window(let flipped, let corners):
+            guard corners.count == 4 else { return screen.clearWindow() }
+            let values = try await evaluateAll(corners).map(\.asDouble)
+            screen.setWindow(x1: values[0], y1: values[1], x2: values[2], y2: values[3], flipped: flipped)
+        case .pcopy(let source, let destination):
+            screen.copyPage(from: try await evaluate(source).asInt, to: try await evaluate(destination).asInt)
+        default:
+            break
         }
     }
 
-    private func executeBlock(_ statements: [Statement], program: ParsedProgram, at pc: Int) async throws -> Int? {
-        for statement in statements {
-            if let jump = try await executeStatement(statement, program: program, at: pc) {
-                return jump
+    private func pixel(_ point: PointExpr) async throws -> (x: Int, y: Int) {
+        let x = try await evaluate(point.x).asDouble
+        let y = try await evaluate(point.y).asDouble
+        return screen.pixel(x: x, y: y, isStep: point.isStep)
+    }
+
+    private func colorIndex(_ expr: Expr?, default fallback: Int? = nil) async throws -> Int {
+        try await evaluateIfPresent(expr)?.asInt ?? fallback ?? screen.foreground
+    }
+
+    private func evaluateIfPresent(_ expr: Expr?) async throws -> QBValue? {
+        guard let expr else { return nil }
+        return try await evaluate(expr)
+    }
+
+    private func evaluateOptional(_ args: [Expr?]) async throws -> [Int?] {
+        var values: [Int?] = []
+        for arg in args {
+            values.append(try await evaluateIfPresent(arg)?.asInt)
+        }
+        return values
+    }
+
+    // MARK: - Other statements
+
+    private func executeSleep(_ duration: Expr?) async throws {
+        guard let duration else {
+            // SLEEP alone waits for a key.
+            while isSleepEnabled, environment.pollKey().isEmpty {
+                if shouldStop { throw QBError.programStopped }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return
+        }
+        let seconds = try await evaluate(duration).asDouble
+        guard isSleepEnabled, seconds > 0 else { return }
+        // Poll stop while sleeping in short slices
+        let deadline = ContinuousClock.now + .seconds(min(seconds, 86_400))
+        while ContinuousClock.now < deadline {
+            if shouldStop { throw QBError.programStopped }
+            try await Task.sleep(until: min(deadline, .now + .milliseconds(50)), clock: .continuous)
+        }
+    }
+
+    private func executeMidAssign(_ target: Expr, start: Expr, length: Expr?, value: Expr) async throws {
+        var text = Array(try await evaluate(target).asString)
+        let offset = max(1, try await evaluate(start).asInt) - 1
+        let replacement = Array(try await evaluate(value).asString)
+        let limit = try await evaluateIfPresent(length)?.asInt ?? replacement.count
+        // MID$ never changes the length of the text.
+        let count = min(max(0, limit), replacement.count, max(0, text.count - offset))
+        if count > 0 {
+            text.replaceSubrange(offset..<(offset + count), with: replacement.prefix(count))
+        }
+        try await assign(target, value: .string(String(text)))
+    }
+
+    private func dimension(_ item: DimItem, shared: Bool) async throws {
+        guard !item.bounds.isEmpty else {
+            return try environment.declare(item.name, type: item.type, shared: shared)
+        }
+        var bounds: [Int] = []
+        for bound in item.bounds {
+            bounds.append(try await evaluateIfPresent(bound.lower)?.asInt ?? environment.optionBase)
+            bounds.append(try await evaluate(bound.upper).asInt)
+        }
+        try environment.dimension(item.name, type: item.type, bounds: bounds, shared: shared)
+    }
+
+    // MARK: - Procedures
+
+    private enum Argument {
+        case reference(String)
+        case value(QBValue)
+        case array(QBArray)
+    }
+
+    /// Runs a SUB or FUNCTION and returns the function's value.
+    private func call(_ procedure: CompiledProcedure, args: [Expr]) async throws -> QBValue {
+        let definition = procedure.definition
+        guard definition.params.count == args.count else {
+            throw QBError.runtime(
+                "\(definition.name) needs \(definition.params.count) argument(s), got \(args.count)"
+            )
+        }
+        guard environment.callDepth < Self.maximumCallDepth else {
+            throw QBError.runtime("Out of stack space: \(definition.name) keeps calling itself")
+        }
+        // Arguments belong to the caller, so evaluate them before entering the new scope.
+        var arguments: [Argument] = []
+        for (param, arg) in zip(definition.params, args) {
+            arguments.append(try await argument(arg, for: param))
+        }
+
+        environment.pushScope()
+        defer { environment.popScope() }
+        for (param, argument) in zip(definition.params, arguments) {
+            switch argument {
+            case .reference(let name): environment.bindParameter(name: param.name, aliasTo: name)
+            case .value(let value): try environment.bindParameter(name: param.name, type: param.type, value: value)
+            case .array(let array): environment.bindParameter(name: param.name, array: array)
             }
         }
-        return nil
+
+        let callee = Frame(code: procedure.code, procedure: definition)
+        do {
+            try await run(callee)
+        } catch QBError.exitSub where definition.kind == .sub {
+        } catch QBError.exitFunction where definition.kind == .function {
+        }
+        return callee.returnValue ?? defaultValue(for: definition.returnType)
+    }
+
+    private func argument(_ arg: Expr, for param: ProcedureParam) async throws -> Argument {
+        if param.isArray {
+            switch arg {
+            case .variable(let name, _), .arrayElement(let name, _, _):
+                if let array = environment.array(named: name) { return .array(array) }
+                throw QBError.runtime("Array \(name) is not DIMensioned")
+            default:
+                throw QBError.runtime("\(param.name)() needs an array")
+            }
+        }
+        if case .variable(let name, _) = arg, !environment.isConstant(name) {
+            return .reference(name)
+        }
+        return .value(try await evaluate(arg))
     }
 
     private func executePrint(_ items: [PrintItem]) async throws {
@@ -640,7 +600,7 @@ public final class Executor: @unchecked Sendable {
         for item in items {
             switch item {
             case .expression(let expr):
-                line += formatPrintValue(try await evaluate(expr))
+                line += try await evaluate(expr).asString
                 needNewColumn = false
             case .separator(.semicolon):
                 needNewColumn = true
@@ -770,71 +730,59 @@ public final class Executor: @unchecked Sendable {
         return text
     }
 
-    private func executeInput(prompts: [String], variables: [Expr]?) async throws {
-        for prompt in prompts {
-            output?.write(prompt)
-        }
-        guard let variables else { return }
-        for variable in variables {
-            let response = try await input?.prompt(prompts.last ?? "? ") ?? ""
+    private func executeInput(prompt: String, variables: [Expr]) async throws {
+        // One line may answer several variables: `INPUT A, B` accepts "3, 4".
+        var pending: [String] = []
+        for (index, variable) in variables.enumerated() {
+            if pending.isEmpty {
+                let line = try await readLine(prompt: prompt)
+                pending = index + 1 < variables.count
+                    ? line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                    : [line]
+            }
+            let isLast = index + 1 == variables.count
+            let response = isLast ? pending.joined(separator: ",") : pending.removeFirst()
             try await assign(variable, value: inputValue(response, for: variable))
         }
     }
 
+    /// Asks the user, then echoes the question and the answer like a real screen would.
+    private func readLine(prompt: String) async throws -> String {
+        let response = try await input?.prompt(prompt) ?? ""
+        output?.echoInput(prompt: prompt, response: response)
+        return response
+    }
+
     private func inputValue(_ response: String, for variable: Expr) -> QBValue {
-        guard case .variable(_, let type) = variable else {
-            return .string(response)
+        let type: QBType = switch variable {
+        case .variable(let name, let type), .arrayElement(let name, let type, _):
+            type == .variant ? environment.declaredType(of: name) : type
+        default: .variant
         }
+        let trimmed = response.trimmingCharacters(in: .whitespaces)
         switch type {
-        case .string:
-            return .string(response)
-        case .integer:
-            return .integer(Int(response.trimmingCharacters(in: .whitespaces)) ?? 0)
-        case .long:
-            return .long(Int(response.trimmingCharacters(in: .whitespaces)) ?? 0)
-        case .single, .double, .variant:
-            let trimmed = response.trimmingCharacters(in: .whitespaces)
-            if let value = Double(trimmed) {
-                return QBValue.from(value, type: type)
-            }
-            return QBValue.from(0, type: type)
-        case .userType:
-            return .string(response)
+        case .string, .userType: return .string(response)
+        case .variant: return Double(trimmed).map { .from($0, type: .variant) } ?? .integer(0)
+        default: return .from(Double(trimmed) ?? 0, type: type)
         }
     }
 
     private func assign(_ target: Expr, value: QBValue) async throws {
         switch target {
         case .variable(let name, let type):
-            if let active = activeFunctionName, name == active {
-                functionReturnValue = value
+            if let procedure = frame.procedure, procedure.kind == .function, name == procedure.name {
+                frame.returnValue = try environment.coerce(value, to: procedure.returnType, name: name)
                 return
             }
             try environment.setVariable(name, value: value, type: type)
         case .fieldAccess(let base, let field):
-            if case .variable(let name, _) = base {
-                try environment.setRecordField(variable: name, field: field, value: value)
-            } else {
-                throw QBError.runtime("Invalid field assignment target")
-            }
-        case .function("INDEX", _):
-            let access = try resolveArrayAccess(target)
-            let indices = try await evaluateIndices(access.indices)
-            try environment.setArray(access.name, indices: indices, value: value, type: access.type)
+            // Rebuild the record from the inside out, so A(3).POS.X works at any depth.
+            let record = try environment.updating(try await evaluate(base), field: field, to: value)
+            try await assign(base, value: record)
+        case .arrayElement(let name, let type, let indices):
+            try environment.setArray(name, indices: try await evaluateIndices(indices), value: value, type: type)
         default:
-            throw QBError.runtime("Invalid assignment target")
-        }
-    }
-
-    private func resolveArrayAccess(_ expr: Expr) throws -> (name: String, type: QBType, indices: [Expr]) {
-        switch expr {
-        case .function("INDEX", let args) where args.count == 2:
-            let inner = try resolveArrayAccess(args[0])
-            return (inner.name, inner.type, inner.indices + [args[1]])
-        case .variable(let name, let type):
-            return (name, type, [])
-        default:
-            throw QBError.runtime("Invalid array access")
+            throw QBError.runtime("Only a variable can stand left of =")
         }
     }
 
@@ -845,106 +793,129 @@ public final class Executor: @unchecked Sendable {
         case .string(let v): return .string(v)
         case .variable(let name, _):
             return try environment.getVariable(name)
+        case .arrayElement(let name, _, let args):
+            return try environment.getArray(name, indices: try await evaluateIndices(args))
         case .fieldAccess(let base, let field):
-            if case .variable(let name, _) = base {
-                return try environment.getRecordField(variable: name, field: field)
+            guard case .record(_, let fields) = try await evaluate(base) else {
+                throw QBError.runtime("Only variables declared AS a TYPE have fields")
             }
-            let value = try await evaluate(base)
-            guard case .record(_, let fields) = value, let fieldValue = fields[field.uppercased()] else {
-                throw QBError.runtime("Invalid field access")
+            guard let value = fields[field] else {
+                throw QBError.runtime("Unknown field \(field)")
             }
-            return fieldValue
+            return value
         case .unary(let op, let rhs):
             let value = try await evaluate(rhs)
             switch op {
-            case .neg: return QBValue.from(-value.asDouble, type: .variant)
-            case .not: return .bool(!value.asBool)
+            case .neg:
+                if case .double(let number) = value { return .double(-number) }
+                return .from(-(try Self.number(value)), type: .variant)
+            case .not:
+                if case .bool(let flag) = value { return .bool(!flag) }
+                return .integer(~value.asInt)
             }
         case .binary(let op, let lhs, let rhs):
-            return try await evaluateBinary(op, lhs: lhs, rhs: rhs)
+            return try Self.apply(op, try await evaluate(lhs), try await evaluate(rhs))
         case .function(let name, let args):
             return try await evaluateFunction(name, args: args)
         }
     }
 
-    private func evaluateBinary(_ op: BinaryOp, lhs: Expr, rhs: Expr) async throws -> QBValue {
-        if op == .and || op == .or || op == .xor || op == .eqv || op == .imp {
-            let left = try await evaluate(lhs).asBool
-            let right = try await evaluate(rhs).asBool
-            switch op {
-            case .and: return .bool(left && right)
-            case .or: return .bool(left || right)
-            case .xor: return .bool(left != right)
-            case .eqv: return .bool(left == right)
-            case .imp: return .bool(!left || right)
-            default: break
-            }
-        }
-
-        let left = try await evaluate(lhs)
-        let right = try await evaluate(rhs)
-
-        if case .string = left, case .string = right, op == .add {
-            return .string(left.asString + right.asString)
-        }
-
-        // String comparisons must use string semantics (not VAL→0)
-        if case .string = left, case .string = right {
-            let ls = left.asString
-            let rs = right.asString
-            switch op {
-            case .eq: return .bool(ls == rs)
-            case .ne: return .bool(ls != rs)
-            case .lt: return .bool(ls < rs)
-            case .le: return .bool(ls <= rs)
-            case .gt: return .bool(ls > rs)
-            case .ge: return .bool(ls >= rs)
-            default: break
-            }
-        }
-        // Mixed string/number equality (common in QB)
-        if op == .eq || op == .ne {
-            if case .string = left, case .string = right {
-                // handled above
-            } else if case .string = left {
-                let equal = left.asString == right.asString || left.asDouble == right.asDouble
-                return .bool(op == .eq ? equal : !equal)
-            } else if case .string = right {
-                let equal = left.asString == right.asString || left.asDouble == right.asDouble
-                return .bool(op == .eq ? equal : !equal)
-            }
-        }
-
-        let l = left.asDouble
-        let r = right.asDouble
-        switch op {
-        case .add: return QBValue.from(l + r, type: .variant)
-        case .sub: return QBValue.from(l - r, type: .variant)
-        case .mul: return QBValue.from(l * r, type: .variant)
-        case .div: return QBValue.from(l / r, type: .variant)
-        case .intDiv: return .integer(Int(l) / max(1, Int(r) == 0 ? 1 : Int(r)))
-        case .pow: return QBValue.from(pow(l, r), type: .variant)
-        case .mod: return .integer(Int(l) % max(1, abs(Int(r)) == 0 ? 1 : Int(r)))
-        case .eq: return .bool(l == r)
-        case .ne: return .bool(l != r)
-        case .lt: return .bool(l < r)
-        case .le: return .bool(l <= r)
-        case .gt: return .bool(l > r)
-        case .ge: return .bool(l >= r)
-        default: return .integer(0)
+    private static func number(_ value: QBValue) throws -> Double {
+        switch value {
+        case .string: throw QBError.runtime("Type mismatch: text cannot be used as a number")
+        case .record: throw QBError.runtime("Type mismatch: use a field of the record")
+        default: return value.asDouble
         }
     }
 
-    private func evaluateFunction(_ name: String, args: [Expr]) async throws -> QBValue {
-        let upper = name.uppercased()
-        if upper == "INDEX", args.count == 2 {
-            let access = try resolveArrayAccess(.function("INDEX", args))
-            let indices = try await evaluateIndices(access.indices)
-            return try environment.getArray(access.name, indices: indices)
+    private static func apply(_ op: BinaryOp, _ left: QBValue, _ right: QBValue) throws -> QBValue {
+        switch op {
+        case .eq, .ne, .lt, .le, .gt, .ge:
+            return .bool(try compare(op, left, right))
+        case .and, .or, .xor, .eqv, .imp:
+            return try applyLogical(op, left, right)
+        case .add:
+            if case .string(let l) = left, case .string(let r) = right { return .string(l + r) }
+        default:
+            break
         }
 
-        if let proc = procedures[upper], proc.kind == .function {
-            return try await runUserFunction(proc, args: args)
+        let l = try number(left)
+        let r = try number(right)
+        let result: Double
+        switch op {
+        case .add: result = l + r
+        case .sub: result = l - r
+        case .mul: result = l * r
+        case .div:
+            guard r != 0 else { throw QBError.runtime("Division by zero") }
+            result = l / r
+        case .pow:
+            guard l != 0 || r >= 0 else { throw QBError.runtime("Division by zero") }
+            result = pow(l, r)
+            guard !result.isNaN else { throw QBError.runtime("Illegal function call: root of a negative number") }
+        case .intDiv, .mod:
+            // Both round their operands to whole numbers first.
+            let divisor = right.asInt
+            guard divisor != 0 else { throw QBError.runtime("Division by zero") }
+            return .integer(op == .mod ? left.asInt % divisor : left.asInt / divisor)
+        default: result = 0
+        }
+        guard result.isFinite else { throw QBError.runtime("Overflow: the number is too large") }
+        if case .double = left { return .double(result) }
+        if case .double = right { return .double(result) }
+        return .from(result, type: .variant)
+    }
+
+    private static func compare(_ op: BinaryOp, _ left: QBValue, _ right: QBValue) throws -> Bool {
+        if case .string(let l) = left, case .string(let r) = right {
+            // Plain character order, as in QuickBASIC
+            return ordered(op, l == r, l.unicodeScalars.lexicographicallyPrecedes(r.unicodeScalars))
+        }
+        if case .string = left, op != .eq, op != .ne { _ = try number(left) }
+        if case .string = right, op != .eq, op != .ne { _ = try number(right) }
+        // Mixed text and number equality is tolerated: "5" = 5
+        let l = left.asDouble
+        let r = right.asDouble
+        return ordered(op, l == r, l < r)
+    }
+
+    private static func ordered(_ op: BinaryOp, _ isEqual: Bool, _ isLess: Bool) -> Bool {
+        switch op {
+        case .eq: isEqual
+        case .ne: !isEqual
+        case .lt: isLess
+        case .le: isLess || isEqual
+        case .gt: !isLess && !isEqual
+        default: !isLess
+        }
+    }
+
+    /// Logical operators work on bits. True is -1 (all bits set), so they combine conditions too.
+    private static func applyLogical(_ op: BinaryOp, _ left: QBValue, _ right: QBValue) throws -> QBValue {
+        _ = try number(left)
+        _ = try number(right)
+        let l = left.asInt
+        let r = right.asInt
+        let bits = switch op {
+        case .and: l & r
+        case .or: l | r
+        case .xor: l ^ r
+        case .eqv: ~(l ^ r)
+        default: ~l | r
+        }
+        if case .bool = left, case .bool = right { return .bool(bits != 0) }
+        return .integer(bits)
+    }
+
+    private func evaluateFunction(_ name: String, args: [Expr]) async throws -> QBValue {
+        let upper = name
+        if let procedure = procedures[upper], procedure.definition.kind == .function {
+            // Inside a function, its bare name reads the value assigned so far.
+            if args.isEmpty, !procedure.definition.params.isEmpty, frame.procedure?.name == upper {
+                return frame.returnValue ?? defaultValue(for: procedure.definition.returnType)
+            }
+            return try await call(procedure, args: args)
         }
 
         // Zero-arg builtins may not evaluate args
@@ -966,13 +937,24 @@ public final class Executor: @unchecked Sendable {
         }
 
         let evaluated = try await evaluateAll(args)
+        let required = Self.requiredArguments[upper] ?? 1
+        guard evaluated.count >= required || upper == "RND" else {
+            throw QBError.runtime("\(upper) needs \(required) argument(s)")
+        }
+        if Self.numericFunctions.contains(upper) { _ = try Self.number(evaluated[0]) }
         switch upper {
-        case "ABS": return QBValue.from(abs(evaluated[0].asDouble), type: .variant)
-        case "INT": return .integer(Int(floor(evaluated[0].asDouble)))
+        case "ABS":
+            if case .double(let v) = evaluated[0] { return .double(abs(v)) }
+            return QBValue.from(abs(evaluated[0].asDouble), type: .variant)
+        case "INT": return QBValue.from(floor(evaluated[0].asDouble), type: .variant)
         case "SGN":
             let v = evaluated[0].asDouble
             return .integer(v > 0 ? 1 : (v < 0 ? -1 : 0))
-        case "SQR": return QBValue.from(sqrt(evaluated[0].asDouble), type: .variant)
+        case "SQR":
+            guard evaluated[0].asDouble >= 0 else {
+                throw QBError.runtime("Illegal function call: SQR of a negative number")
+            }
+            return QBValue.from(sqrt(evaluated[0].asDouble), type: .variant)
         case "SIN": return QBValue.from(sin(evaluated[0].asDouble), type: .variant)
         case "COS": return QBValue.from(cos(evaluated[0].asDouble), type: .variant)
         case "TAN": return QBValue.from(tan(evaluated[0].asDouble), type: .variant)
@@ -980,7 +962,7 @@ public final class Executor: @unchecked Sendable {
             if evaluated.isEmpty {
                 return .single(environment.nextRandom())
             }
-            let n = evaluated[0].asDouble
+            let n = Double(evaluated[0].asInt)
             if n == 0 {
                 return .single(environment.lastRandom)
             }
@@ -988,31 +970,38 @@ public final class Executor: @unchecked Sendable {
                 environment.seedRandom(Int(n))
                 return .single(environment.nextRandom())
             }
-            let bound = Int(n)
+            let bound = evaluated[0].asInt
             if bound > 0 {
                 return .integer(Int(environment.nextRandom() * Double(bound)) + 1)
             }
             return .single(environment.nextRandom())
-        case "EXP": return QBValue.from(exp(evaluated[0].asDouble), type: .variant)
-        case "LOG": return QBValue.from(log(evaluated[0].asDouble), type: .variant)
+        case "EXP":
+            let result = exp(evaluated[0].asDouble)
+            guard result.isFinite else { throw QBError.runtime("Overflow: the number is too large") }
+            return QBValue.from(result, type: .variant)
+        case "LOG":
+            guard evaluated[0].asDouble > 0 else {
+                throw QBError.runtime("Illegal function call: LOG needs a number above zero")
+            }
+            return QBValue.from(log(evaluated[0].asDouble), type: .variant)
         case "ATN": return QBValue.from(atan(evaluated[0].asDouble), type: .variant)
-        case "FIX": return QBValue.from(Double(Int(evaluated[0].asDouble)), type: .variant)
-        case "CINT": return .integer(Int(evaluated[0].asDouble.rounded()))
+        case "FIX": return QBValue.from(evaluated[0].asDouble.rounded(.towardZero), type: .variant)
+        case "CINT": return .integer(evaluated[0].asInt)
         case "CDBL": return .double(evaluated[0].asDouble)
         case "CSNG": return .single(evaluated[0].asDouble)
-        case "CLNG": return .long(Int(evaluated[0].asDouble.rounded()))
+        case "CLNG": return .long(evaluated[0].asInt)
         case "ASC":
             let s = evaluated[0].asString
             guard let first = s.unicodeScalars.first else { return .integer(0) }
             return .integer(Int(first.value))
         case "CHR", "CHR$":
-            let code = evaluated[0].asInt % 256
+            let code = ((evaluated[0].asInt % 256) + 256) % 256
             if let scalar = UnicodeScalar(code) {
                 return .string(String(Character(scalar)))
             }
             return .string("")
         case "STR", "STR$": return .string(formatStr(evaluated[0]))
-        case "VAL": return QBValue.from(Double(evaluated[0].asString) ?? 0, type: .variant)
+        case "VAL": return QBValue.from(Self.leadingNumber(in: evaluated[0].asString), type: .variant)
         case "LEN": return .integer(evaluated[0].asString.count)
         case "LEFT", "LEFT$":
             let s = evaluated[0].asString
@@ -1028,7 +1017,7 @@ public final class Executor: @unchecked Sendable {
             let length = evaluated.count > 2 ? max(0, evaluated[2].asInt) : s.count - start + 1
             let offset = start - 1
             guard offset < s.count else { return .string("") }
-            let end = min(s.count, offset + length)
+            let end = offset + min(length, s.count - offset)
             return .string(String(s[s.index(s.startIndex, offsetBy: offset)..<s.index(s.startIndex, offsetBy: end)]))
         case "UCASE", "UCASE$": return .string(evaluated[0].asString.uppercased())
         case "LCASE", "LCASE$": return .string(evaluated[0].asString.lowercased())
@@ -1038,7 +1027,7 @@ public final class Executor: @unchecked Sendable {
             return .string(evaluated[0].asString.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression))
         case "SPACE", "SPACE$":
             let n = max(0, evaluated[0].asInt)
-            return .string(String(repeating: " ", count: n))
+            return .string(String(repeating: " ", count: min(n, Self.maximumTextLength)))
         case "HEX", "HEX$":
             return .string(String(evaluated[0].asInt, radix: 16).uppercased())
         case "OCT", "OCT$":
@@ -1076,156 +1065,65 @@ public final class Executor: @unchecked Sendable {
                 if case .string = evaluated[1] {
                     ch = evaluated[1].asString.first.map(String.init) ?? " "
                 } else {
-                    let code = evaluated[1].asInt % 256
+                    let code = ((evaluated[1].asInt % 256) + 256) % 256
                     ch = UnicodeScalar(code).map { String(Character($0)) } ?? " "
                 }
             } else {
                 ch = " "
             }
-            return .string(String(repeating: ch, count: count))
+            return .string(String(repeating: ch, count: min(count, Self.maximumTextLength)))
         case "LBOUND":
-            let arrayName: String
-            if case .variable(let n, _) = args[0] {
-                arrayName = n
-            } else {
-                arrayName = evaluated[0].asString
-            }
-            let dim = evaluated.count > 1 ? evaluated[1].asInt : 1
-            return .integer(try environment.lbound(arrayName, dimension: dim))
+            return .integer(try arrayArgument(args[0]).lbound(dimension: evaluated.count > 1 ? evaluated[1].asInt : 1))
         case "UBOUND":
-            let arrayName: String
-            if case .variable(let n, _) = args[0] {
-                arrayName = n
-            } else {
-                arrayName = evaluated[0].asString
-            }
-            let dim = evaluated.count > 1 ? evaluated[1].asInt : 1
-            return .integer(try environment.ubound(arrayName, dimension: dim))
+            return .integer(try arrayArgument(args[0]).ubound(dimension: evaluated.count > 1 ? evaluated[1].asInt : 1))
+        case "EOF":
+            return .bool(try environment.fileStore.isAtEnd(evaluated[0].asInt))
         case "POINT":
-            return .integer(screen.point(x: evaluated[0].asInt, y: evaluated[1].asInt))
+            let (x, y) = screen.pixel(x: evaluated[0].asDouble, y: evaluated[1].asDouble)
+            return .integer(screen.point(x: x, y: y))
         default:
             throw QBError.runtime("Unknown function \(upper)")
         }
     }
 
-    private func clauseMatches(_ clause: CaseClause, value: QBValue) async throws -> Bool {
-        if clause.isElse {
-            return true
-        }
-        if let op = clause.isCompare, let rhs = clause.compareValue {
-            let left = value.asDouble
-            let right = try await evaluate(rhs).asDouble
-            switch op {
-            case .eq: return left == right
-            case .ne: return left != right
-            case .lt: return left < right
-            case .le: return left <= right
-            case .gt: return left > right
-            case .ge: return left >= right
-            default: return false
-            }
-        }
-        if let values = clause.values {
-            for expr in values {
-                let v = try await evaluate(expr)
-                if v.asString == value.asString || v.asDouble == value.asDouble {
-                    return true
-                }
-            }
-        }
-        return false
+    private static let maximumTextLength = 1_000_000
+
+    private static let requiredArguments: [String: Int] = [
+        "LEFT": 2, "LEFT$": 2, "RIGHT": 2, "RIGHT$": 2, "MID": 2, "MID$": 2,
+        "INSTR": 2, "STRING": 1, "STRING$": 1, "POINT": 2
+    ]
+
+    private static let numericFunctions: Set<String> = [
+        "ABS", "INT", "SGN", "SQR", "SIN", "COS", "TAN", "EXP", "LOG", "ATN", "FIX",
+        "CINT", "CDBL", "CSNG", "CLNG"
+    ]
+
+    /// VAL reads as much of the text as looks like a number: VAL("12 apples") is 12.
+    private static func leadingNumber(in text: String) -> Double {
+        let compact = text.filter { !$0.isWhitespace }
+        guard let match = compact.firstMatch(of: /^[+-]?(\d+\.?\d*|\.\d+)([eEdD][+-]?\d+)?/) else { return 0 }
+        let number = match.output.0.uppercased().replacingOccurrences(of: "D", with: "E")
+        return Double(number) ?? Double(number + "0") ?? 0
     }
 
-    private func formatStr(_ value: QBValue) -> String {
-        switch value {
-        case .string(let s): return s
+    private func arrayArgument(_ expr: Expr) throws -> QBArray {
+        switch expr {
+        case .variable(let name, _), .arrayElement(let name, _, _):
+            if let array = environment.array(named: name) { return array }
+            throw QBError.runtime("Array \(name) is not DIMensioned")
         default:
-            let d = value.asDouble
-            if d >= 0 {
-                return " \(formatPrintValue(value))"
-            }
-            return formatPrintValue(value)
+            throw QBError.runtime("LBOUND and UBOUND need an array")
         }
     }
 
-    private func formatPrintValue(_ value: QBValue) -> String {
-        switch value {
-        case .string(let s): return s
-        case .bool(let b): return b ? "-1" : "0"
-        case .integer(let v): return String(v)
-        case .long(let v): return String(v)
-        case .single(let v), .double(let v):
-            if v.rounded() == v {
-                return String(Int(v))
-            }
-            return String(v)
-        case .record(let typeName, _):
-            return "{\(typeName)}"
-        }
-    }
-
-    private func skipWhileEnd(program: ParsedProgram, from pc: Int) throws -> Int? {
-        var depth = 1
-        var i = pc + 1
-        while i < program.lines.count {
-            for statement in program.lines[i].statements {
-                switch statement {
-                case .whileLoop: depth += 1
-                case .wend:
-                    depth -= 1
-                    if depth == 0 {
-                        return program.lines[i].lineNumber ?? i
-                    }
-                default: break
-                }
-            }
-            i += 1
-        }
-        throw QBError.runtime("WHILE without WEND")
-    }
-
-    private func preloadData(from program: ParsedProgram) async throws {
-        environment.resetData()
-        for line in program.lines {
-            for statement in line.statements {
-                if case .data(let items) = statement {
-                    if let lineNumber = line.lineNumber {
-                        environment.registerDataLine(lineNumber)
-                    }
-                    var values: [QBValue] = []
-                    for expr in items {
-                        values.append(try await evaluate(expr))
-                    }
-                    environment.appendData(values)
-                }
-            }
-        }
-    }
-
-    private func resolveJump(_ target: Int, in program: ParsedProgram) -> Int? {
-        if target < 0 {
-            let pc = -target - 1
-            if pc >= 0 && pc < program.lines.count {
-                return pc
-            }
-            return nil
-        }
-        if let linePC = program.lineIndex[target] {
-            return linePC
-        }
-        // Also allow direct PC for for-loop restarts when no line numbers
-        if target >= 0 && target < program.lines.count {
-            return target
-        }
-        return nil
+    /// STR$ keeps a leading space where a minus sign would be.
+    private func formatStr(_ value: QBValue) -> String {
+        if case .string(let text) = value { return text }
+        return value.asDouble >= 0 ? " \(value.asString)" : value.asString
     }
 
     private func evaluateIndices(_ indices: [Expr]) async throws -> [Int] {
-        var result: [Int] = []
-        for index in indices {
-            result.append(try await evaluate(index).asInt)
-        }
-        return result
+        try await evaluateAll(indices).map(\.asInt)
     }
 
     private func evaluateAll(_ args: [Expr]) async throws -> [QBValue] {
@@ -1235,47 +1133,31 @@ public final class Executor: @unchecked Sendable {
         }
         return result
     }
+}
 
-    private func defaultQBValue(for type: QBType) -> QBValue {
-        defaultValue(for: type)
-    }
+/// The running state of the main program or of one procedure call.
+private final class Frame {
+    let code: CompiledCode
+    let procedure: ProcedureDef?
+    var loops: [LoopState?]
+    var selectors: [QBValue?]
+    var returnStack: [Int] = []
+    var returnValue: QBValue?
 
-    private func skipToNext(program: ParsedProgram, from pc: Int, keyword: Keyword) throws -> Int {
-        var depth = 1
-        var i = pc + 1
-        while i < program.lines.count {
-            for statement in program.lines[i].statements {
-                switch (keyword, statement) {
-                case (.next, .forLoop): depth += 1
-                case (.next, .next):
-                    depth -= 1
-                    if depth == 0 { return i + 1 }
-                case (.loop, .doLoop): depth += 1
-                case (.loop, .loop):
-                    depth -= 1
-                    if depth == 0 { return i + 1 }
-                case (.wend, .whileLoop): depth += 1
-                case (.wend, .wend):
-                    depth -= 1
-                    if depth == 0 { return i + 1 }
-                default: break
-                }
-            }
-            i += 1
-        }
-        throw QBError.runtime("Missing matching \(keyword.rawValue.uppercased())")
+    init(code: CompiledCode, procedure: ProcedureDef?) {
+        self.code = code
+        self.procedure = procedure
+        loops = Array(repeating: nil, count: code.loopCount)
+        selectors = Array(repeating: nil, count: code.selectCount)
     }
 }
 
-private struct ForFrame {
-    let name: String
-    let type: QBType
+private struct LoopState {
     let end: Double
     let step: Double
-    let linePC: Int
 }
 
-private struct DoFrame {
-    let mode: DoMode
-    let linePC: Int
+private struct CompiledProcedure {
+    let definition: ProcedureDef
+    let code: CompiledCode
 }

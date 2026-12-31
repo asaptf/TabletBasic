@@ -8,10 +8,12 @@ public enum ProcedureKind: String, Sendable {
 public struct ProcedureParam: Sendable {
     public let name: String
     public let type: QBType
+    public let isArray: Bool
 
-    public init(name: String, type: QBType) {
+    public init(name: String, type: QBType, isArray: Bool = false) {
         self.name = name
         self.type = type
+        self.isArray = isArray
     }
 }
 

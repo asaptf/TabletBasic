@@ -7,6 +7,8 @@ public enum TokenKind: Equatable, Sendable {
     case identifier(String)
     case keyword(Keyword)
     case lineNumber(Int)
+    /// `#n` in OPEN / PRINT / INPUT / CLOSE.
+    case fileNumber(Int)
     case typeSuffix(TypeSuffix)
     case plus, minus, asterisk, slash, backslash, caret
     case assign
@@ -104,6 +106,7 @@ public struct Keyword: Hashable, Sendable, RawRepresentable {
     public static let or = Keyword(rawValue: "or")
     public static let output = Keyword(rawValue: "output")
     public static let paint = Keyword(rawValue: "paint")
+    public static let palette = Keyword(rawValue: "palette")
     public static let pcopy = Keyword(rawValue: "pcopy")
     public static let peek = Keyword(rawValue: "peek")
     public static let poke = Keyword(rawValue: "poke")
@@ -160,6 +163,7 @@ public struct Keyword: Hashable, Sendable, RawRepresentable {
     public static let wend = Keyword(rawValue: "wend")
     public static let `while` = Keyword(rawValue: "while")
     public static let width = Keyword(rawValue: "width")
+    public static let window = Keyword(rawValue: "window")
     public static let write = Keyword(rawValue: "write")
     public static let xor = Keyword(rawValue: "xor")
 
@@ -169,12 +173,12 @@ public struct Keyword: Hashable, Sendable, RawRepresentable {
         .defsng, .defstr, .dim, .do, .double, .draw, .else, .elseif, .end, .eqv, .erase,
         .exit, .exp, .field, .for, .function, .get, .gosub, .goto, .if, .imp, .inkey, .input,
         .instr, .int, .integer, .left, .len, .let, .line, .lbound, .loc, .locate, .log, .long, .loop, .lset,
-        .ltrim, .mid, .mod, .next, .not, .on, .open, .option, .or, .output, .paint, .pcopy, .peek, .poke,
+        .ltrim, .mid, .mod, .next, .not, .on, .open, .option, .or, .output, .paint, .palette, .pcopy, .peek, .poke,
         .preset, .print, .pset, .put, .random, .randomize, .read, .redim, .rem, .restore, .return,
         .right, .rset, .rtrim, .rnd, .select, .screen, .seek, .sgn, .shared, .sin, .single, .sleep, .sng,
         .sound, .space, .spc, .sqr, .static, .step, .stop, .str, .string, .sub, .swap,
         .tab, .tan, .then, .time, .timer, .to, .type, .ubound, .ucase, .lcase, .until, .using, .val, .varptr, .view,
-        .wend, .while, .width, .write, .xor
+        .wend, .while, .width, .window, .write, .xor
     ]
 
     public static let lookup: [String: Keyword] = {

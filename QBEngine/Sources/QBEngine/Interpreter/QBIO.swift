@@ -4,53 +4,48 @@ public protocol QBInputHandler: AnyObject, Sendable {
     func prompt(_ text: String) async throws -> String
 }
 
-public protocol QBKeySource: AnyObject, Sendable {
-    func pollKey() -> String
-}
-
-/// Testable FIFO of keystrokes for `INKEY$`. The IDE and tests share this type.
-public final class QueueKeySource: QBKeySource, @unchecked Sendable {
-    private var queue: [String] = []
-    private let lock = NSLock()
-
-    public init() {}
-
-    public func enqueue(_ key: String) {
-        lock.lock()
-        queue.append(key)
-        lock.unlock()
-    }
-
-    public func pollKey() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !queue.isEmpty else { return "" }
-        return queue.removeFirst()
-    }
-}
-
 public protocol QBOutputHandler: AnyObject, Sendable {
     func write(_ text: String)
     func writeLine(_ text: String)
     func clear()
     func beep()
+    /// Shows a finished INPUT: the question and what the user typed.
+    func echoInput(prompt: String, response: String)
 }
 
+public extension QBOutputHandler {
+    func echoInput(prompt: String, response: String) {
+        writeLine(prompt + response)
+    }
+}
+
+/// Collects program output. The interpreter writes from its own thread, so access is locked.
 public final class ConsoleOutputHandler: QBOutputHandler, @unchecked Sendable {
-    public private(set) var buffer: String = ""
+    /// Long-running programs keep only their latest output, like a scrolling screen.
+    private static let maximumLength = 200_000
+
+    private let lock = NSLock()
+    private var text = ""
 
     public init() {}
 
-    public func write(_ text: String) {
-        buffer += text
+    public var buffer: String { lock.withLock { text } }
+
+    public func write(_ newText: String) {
+        lock.withLock {
+            text += newText
+            if text.utf8.count > Self.maximumLength {
+                text = String(text.suffix(Self.maximumLength / 2))
+            }
+        }
     }
 
     public func writeLine(_ text: String) {
-        buffer += text + "\n"
+        write(text + "\n")
     }
 
     public func clear() {
-        buffer = ""
+        lock.withLock { text = "" }
     }
 
     public func beep() {}

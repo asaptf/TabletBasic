@@ -1,335 +1,289 @@
 import Foundation
 
-private enum VariableBinding {
-    case stored(QBValue, QBType)
-    case alias(String)
-}
-
+/// Variables of the main program or of one running procedure.
 private struct VariableScope {
-    var bindings: [String: VariableBinding] = [:]
+    struct Alias {
+        let name: String
+        /// Index into the scope stack, or `Environment.globalDepth`.
+        let depth: Int
+    }
+
+    var values: [String: QBValue] = [:]
+    var types: [String: QBType] = [:]
+    var arrays: [String: QBArray] = [:]
+    /// By-reference parameters, SHARED and STATIC names.
+    var aliases: [String: Alias] = [:]
 }
 
+/// Program state. Names are expected in the parser's canonical form: uppercase, `$` kept for text.
 public final class Environment: @unchecked Sendable {
-    private var scalars: [String: QBValue] = [:]
-    private var arrays: [String: QBArray] = [:]
+    fileprivate static let globalDepth = -1
+
+    private var globals = VariableScope()
+    private var scopes: [VariableScope] = []
+    /// Names declared with DIM SHARED: visible in every procedure.
+    private var sharedNames: Set<String> = []
     private var constants: [String: QBValue] = [:]
     private var defaultTypes: [Character: QBType] = [:]
-    private var scopeStack: [VariableScope] = []
-    private var dataItems: [QBValue] = []
-    private var dataPointer: Int = 0
-    private var dataLineStarts: [(line: Int, index: Int)] = []
-    private var staticStorage: [String: [String: QBValue]] = [:]
     private var typeDefs: [String: TypeDef] = [:]
-    public var optionBase: Int = 0
+    private var dataItems: [QBValue] = []
+    private var dataPointer = 0
+    private var dataLineStarts: [(line: Int, index: Int)] = []
+    private var dataLabelStarts: [String: Int] = [:]
+    public var optionBase = 0
     public var randomSeed: UInt64 = 1
     public private(set) var lastRandom: Double = 0
     public let fileStore = FileStore()
-    public var keyQueue: [String] = []
-    public var programStartTime: Date = Date()
+    private var keyQueue: [String] = []
+    private let keyLock = NSLock()
 
     public init() {
         seedRandom()
-        programStartTime = Date()
     }
 
     public func resetSession() {
-        scalars.removeAll()
-        arrays.removeAll()
+        globals = VariableScope()
+        scopes.removeAll()
+        sharedNames.removeAll()
         constants.removeAll()
-        scopeStack.removeAll()
         defaultTypes.removeAll()
         typeDefs.removeAll()
-        dataItems = []
-        dataPointer = 0
-        dataLineStarts = []
-        staticStorage.removeAll()
+        loadData([], lineStarts: [], labelStarts: [:])
         optionBase = 0
-        keyQueue.removeAll()
-        programStartTime = Date()
+        keyLock.withLock { keyQueue.removeAll() }
         fileStore.closeAll()
     }
+
+    // MARK: - Types
 
     public func registerTypes(_ defs: [String: TypeDef]) {
         typeDefs = defs
     }
 
-    public func typeDef(named name: String) -> TypeDef? {
-        typeDefs[name.uppercased()]
-    }
-
     public func defaultType(for name: String) -> QBType {
-        guard let first = name.uppercased().first else { return .variant }
+        guard !defaultTypes.isEmpty, let first = name.first else { return .variant }
         return defaultTypes[first] ?? .variant
     }
 
     public func setDefaultType(_ type: QBType, from start: Character, to end: Character) {
-        let lower = min(start, end)
-        let upper = max(start, end)
-        for code in lower.asciiValue!...upper.asciiValue! {
-            let scalar = UnicodeScalar(code)
-            defaultTypes[Character(scalar)] = type
+        guard let first = start.asciiValue, let last = end.asciiValue else { return }
+        for code in min(first, last)...max(first, last) {
+            defaultTypes[Character(UnicodeScalar(code))] = type
         }
-    }
-
-    public func pushScope() {
-        scopeStack.append(VariableScope())
-    }
-
-    public func popScope() {
-        guard !scopeStack.isEmpty else { return }
-        scopeStack.removeLast()
-    }
-
-    public func bindParameter(name: String, type: QBType, aliasTo variable: String) {
-        let key = name.uppercased()
-        guard !scopeStack.isEmpty else { return }
-        scopeStack[scopeStack.count - 1].bindings[key] = .alias(variable.uppercased())
-    }
-
-    public func bindParameter(name: String, type: QBType, value: QBValue) {
-        let key = name.uppercased()
-        guard !scopeStack.isEmpty else { return }
-        scopeStack[scopeStack.count - 1].bindings[key] = .stored(coerce(value, to: type), type)
-    }
-
-    public func bindShared(_ name: String) {
-        let key = name.uppercased()
-        guard !scopeStack.isEmpty else { return }
-        // Alias to global of the same name (resolved specially to avoid circular lookup)
-        scopeStack[scopeStack.count - 1].bindings[key] = .alias("__GLOBAL__." + key)
-    }
-
-    public func bindStatic(procedure: String, name: String, type: QBType) {
-        let proc = procedure.uppercased()
-        let key = name.uppercased()
-        if staticStorage[proc] == nil {
-            staticStorage[proc] = [:]
-        }
-        if staticStorage[proc]?[key] == nil {
-            staticStorage[proc]?[key] = defaultValue(for: type)
-        }
-        guard !scopeStack.isEmpty else { return }
-        let storageKey = "\(proc).\(key)"
-        // Alias to a pseudo-global key held in scalars via static bridge
-        if scalars[storageKey] == nil {
-            scalars[storageKey] = staticStorage[proc]?[key] ?? defaultValue(for: type)
-        }
-        scopeStack[scopeStack.count - 1].bindings[key] = .alias(storageKey)
-    }
-
-    public func syncStaticFromScalars(procedure: String, name: String) {
-        let proc = procedure.uppercased()
-        let key = name.uppercased()
-        let storageKey = "\(proc).\(key)"
-        if let value = scalars[storageKey] {
-            staticStorage[proc]?[key] = value
-        }
-    }
-
-    public func defineConstant(_ name: String, value: QBValue) throws {
-        let key = name.uppercased()
-        if constants[key] != nil {
-            throw QBError.runtime("Constant \(key) already defined")
-        }
-        constants[key] = value
-    }
-
-    public func getVariable(_ name: String) throws -> QBValue {
-        let key = name.uppercased()
-        if let constant = constants[key] { return constant }
-        if let value = try resolveScopedVariable(key) {
-            return value
-        }
-        if let value = scalars[key] { return value }
-        let type = defaultType(for: key)
-        return defaultValue(for: type)
-    }
-
-    public func setVariable(_ name: String, value: QBValue, type: QBType) throws {
-        let key = name.uppercased()
-        if constants[key] != nil {
-            throw QBError.runtime("Cannot assign to constant \(key)")
-        }
-        if try setScopedVariable(key, value: value, type: type) {
-            return
-        }
-        scalars[key] = coerce(value, to: type)
-    }
-
-    public func setRecordField(variable: String, field: String, value: QBValue) throws {
-        let key = variable.uppercased()
-        let fieldKey = field.uppercased()
-        var record = try getVariable(key)
-        guard case .record(let typeName, var fields) = record else {
-            throw QBError.runtime("Variable \(key) is not a user-defined type")
-        }
-        fields[fieldKey] = value
-        record = .record(typeName: typeName, fields: fields)
-        try setVariable(key, value: record, type: .userType(typeName))
-    }
-
-    public func getRecordField(variable: String, field: String) throws -> QBValue {
-        let record = try getVariable(variable)
-        guard case .record(_, let fields) = record else {
-            throw QBError.runtime("Variable \(variable) is not a user-defined type")
-        }
-        guard let value = fields[field.uppercased()] else {
-            throw QBError.runtime("Unknown field \(field)")
-        }
-        return value
     }
 
     public func makeRecord(typeName: String) throws -> QBValue {
-        guard let def = typeDefs[typeName.uppercased()] else {
+        guard let def = typeDefs[typeName] else {
             throw QBError.runtime("Unknown type \(typeName)")
         }
         var fields: [String: QBValue] = [:]
         for field in def.fields {
-            fields[field.name] = defaultValue(for: field.type)
+            fields[field.name] = try initialValue(for: field.type)
         }
         return .record(typeName: def.name, fields: fields)
     }
 
-    private func resolveScopedVariable(_ key: String, visited: Set<String> = []) throws -> QBValue? {
-        guard !visited.contains(key) else {
-            throw QBError.runtime("Circular parameter alias for '\(key)'")
-        }
-        var nextVisited = visited
-        nextVisited.insert(key)
-
-        for scope in scopeStack.reversed() {
-            guard let binding = scope.bindings[key] else { continue }
-            switch binding {
-            case .stored(let value, _):
-                return value
-            case .alias(let target):
-                let globalKey = target.hasPrefix("__GLOBAL__.") ? String(target.dropFirst("__GLOBAL__.".count)) : target
-                if target.hasPrefix("__GLOBAL__.") {
-                    if let value = scalars[globalKey] { return value }
-                    if let constant = constants[globalKey] { return constant }
-                    return defaultValue(for: defaultType(for: globalKey))
-                }
-                if let value = try resolveScopedVariable(target, visited: nextVisited) {
-                    return value
-                }
-                if let value = scalars[target] {
-                    return value
-                }
-                if let constant = constants[target] {
-                    return constant
-                }
-                return defaultValue(for: defaultType(for: target))
-            }
-        }
-        return nil
+    public func initialValue(for type: QBType) throws -> QBValue {
+        if case .userType(let name) = type { return try makeRecord(typeName: name) }
+        return defaultValue(for: type)
     }
 
-    private func setScopedVariable(_ key: String, value: QBValue, type: QBType) throws -> Bool {
-        for index in stride(from: scopeStack.count - 1, through: 0, by: -1) {
-            guard let binding = scopeStack[index].bindings[key] else { continue }
-            switch binding {
-            case .stored(_, let storedType):
-                scopeStack[index].bindings[key] = .stored(coerce(value, to: storedType), storedType)
-                return true
-            case .alias(let target):
-                if target.hasPrefix("__GLOBAL__.") {
-                    let globalKey = String(target.dropFirst("__GLOBAL__.".count))
-                    scalars[globalKey] = coerce(value, to: type)
-                    return true
-                }
-                try setVariable(target, value: value, type: type)
-                return true
+    /// Returns `record` with one field replaced, converted to the field's declared type.
+    public func updating(_ record: QBValue, field: String, to value: QBValue) throws -> QBValue {
+        guard case .record(let typeName, var fields) = record else {
+            throw QBError.runtime("Only variables declared AS a TYPE have fields")
+        }
+        guard let type = typeDefs[typeName]?.fields.first(where: { $0.name == field })?.type else {
+            throw QBError.runtime("Unknown field \(field)")
+        }
+        fields[field] = try coerce(value, to: type, name: field)
+        return .record(typeName: typeName, fields: fields)
+    }
+
+    // MARK: - Scopes
+
+    public var callDepth: Int { scopes.count }
+
+    public func pushScope() {
+        scopes.append(VariableScope())
+    }
+
+    public func popScope() {
+        _ = scopes.popLast()
+    }
+
+    /// Passes a caller's variable by reference. Call after `pushScope()`.
+    public func bindParameter(name: String, aliasTo variable: String) {
+        guard let current = scopes.indices.last else { return }
+        scopes[current].aliases[name] = .init(name: variable, depth: current - 1)
+    }
+
+    public func bindParameter(name: String, type: QBType, value: QBValue) throws {
+        guard let current = scopes.indices.last else { return }
+        scopes[current].types[name] = type
+        scopes[current].values[name] = try coerce(value, to: type, name: name)
+    }
+
+    public func bindParameter(name: String, array: QBArray) {
+        guard let current = scopes.indices.last else { return }
+        scopes[current].arrays[name] = array
+    }
+
+    public func bindShared(_ name: String) {
+        guard let current = scopes.indices.last else { return }
+        scopes[current].aliases[name] = .init(name: name, depth: Self.globalDepth)
+    }
+
+    /// STATIC variables live in the global scope under a name no program can spell.
+    public func bindStatic(procedure: String, name: String) {
+        guard let current = scopes.indices.last else { return }
+        scopes[current].aliases[name] = .init(name: "\(procedure).\(name)", depth: Self.globalDepth)
+    }
+
+    /// Follows references to the scope that really stores the variable.
+    private func resolve(_ name: String) -> VariableScope.Alias {
+        var target = VariableScope.Alias(name: name, depth: scopes.count - 1)
+        while target.depth >= 0 {
+            if let alias = scopes[target.depth].aliases[target.name] {
+                target = alias
+            } else if sharedNames.contains(target.name) {
+                return .init(name: target.name, depth: Self.globalDepth)
+            } else {
+                break
             }
         }
-        return false
+        return target
+    }
+
+    private func withScope<T>(_ depth: Int, _ body: (inout VariableScope) throws -> T) rethrows -> T {
+        depth < 0 ? try body(&globals) : try body(&scopes[depth])
+    }
+
+    // MARK: - Scalars
+
+    public func defineConstant(_ name: String, value: QBValue) throws {
+        guard constants.updateValue(value, forKey: name) == nil else {
+            throw QBError.runtime("Constant \(name) already defined")
+        }
+    }
+
+    public func isConstant(_ name: String) -> Bool { constants[name] != nil }
+
+    /// The type given by DIM ... AS, or the DEFxxx default.
+    public func declaredType(of name: String) -> QBType {
+        let target = resolve(name)
+        return withScope(target.depth) { $0.types[target.name] }
+            ?? array(named: name)?.type
+            ?? defaultType(for: name)
+    }
+
+    public func getVariable(_ name: String) throws -> QBValue {
+        if let constant = constants[name] { return constant }
+        let target = resolve(name)
+        let stored = withScope(target.depth) { $0.values[target.name] }
+        return stored ?? defaultValue(for: name.hasSuffix("$") ? .string : defaultType(for: name))
+    }
+
+    public func setVariable(_ name: String, value: QBValue, type: QBType) throws {
+        guard constants[name] == nil else {
+            throw QBError.runtime("Cannot assign to constant \(name)")
+        }
+        let target = resolve(name)
+        let declared = withScope(target.depth) { $0.types[target.name] }
+        let effective = declared ?? (type == .variant ? defaultType(for: name) : type)
+        let converted = try coerce(value, to: effective, name: name)
+        withScope(target.depth) { $0.values[target.name] = converted }
+    }
+
+    public func declare(_ name: String, type: QBType, shared: Bool) throws {
+        if shared { sharedNames.insert(name) }
+        let target = resolve(name)
+        let value = try initialValue(for: type)
+        withScope(target.depth) { scope in
+            scope.types[target.name] = type == .variant ? nil : type
+            scope.values[target.name] = value
+        }
+    }
+
+    // MARK: - Arrays
+
+    /// Arrays of the main program are also visible in procedures that have no array of that name.
+    public func array(named name: String) -> QBArray? {
+        let target = resolve(name)
+        return withScope(target.depth) { $0.arrays[target.name] } ?? globals.arrays[name]
     }
 
     public func getArray(_ name: String, indices: [Int]) throws -> QBValue {
-        let key = name.uppercased()
-        guard let array = arrays[key] else {
-            throw QBError.runtime("Array '\(key)' not dimensioned")
+        guard let array = array(named: name) else {
+            throw QBError.runtime("\(name)( ) is not a known function or a DIMensioned array")
         }
         return try array.get(indices)
     }
 
     public func setArray(_ name: String, indices: [Int], value: QBValue, type: QBType) throws {
-        let key = name.uppercased()
-        guard let array = arrays[key] else {
-            throw QBError.runtime("Array '\(key)' not dimensioned")
+        if array(named: name) == nil {
+            // Using an array without DIM gives it subscripts up to 10, as in classic BASIC.
+            try dimension(name, type: type, bounds: indices.flatMap { _ in [optionBase, 10] }, shared: false)
         }
-        try array.set(indices, value: coerce(value, to: type))
+        guard let array = array(named: name) else { return }
+        try array.set(indices, value: try coerce(value, to: array.type, name: name))
     }
 
-    public func dimension(_ name: String, type: QBType, bounds: [Int]) throws {
-        let key = name.uppercased()
-        arrays[key] = try QBArray(type: type, bounds: bounds, optionBase: optionBase)
-    }
-
-    public func lbound(_ name: String, dimension: Int = 1) throws -> Int {
-        let key = name.uppercased()
-        guard let array = arrays[key] else {
-            throw QBError.runtime("Array '\(key)' not dimensioned")
-        }
-        return try array.lbound(dimension: dimension)
-    }
-
-    public func ubound(_ name: String, dimension: Int = 1) throws -> Int {
-        let key = name.uppercased()
-        guard let array = arrays[key] else {
-            throw QBError.runtime("Array '\(key)' not dimensioned")
-        }
-        return try array.ubound(dimension: dimension)
+    public func dimension(_ name: String, type: QBType, bounds: [Int], shared: Bool) throws {
+        if shared { sharedNames.insert(name) }
+        let resolved = type == .variant ? defaultType(for: name) : type
+        let array = try QBArray(type: resolved, bounds: bounds, initialValue: try initialValue(for: resolved))
+        let target = resolve(name)
+        withScope(target.depth) { $0.arrays[target.name] = array }
     }
 
     public func eraseArray(_ name: String) {
-        arrays.removeValue(forKey: name.uppercased())
+        let target = resolve(name)
+        withScope(target.depth) { $0.arrays[target.name] = nil }
     }
 
+    // MARK: - Keys
+
     public func injectKey(_ key: String) {
-        keyQueue.append(key)
+        keyLock.withLock { keyQueue.append(key) }
     }
 
     public func pollKey() -> String {
-        guard !keyQueue.isEmpty else { return "" }
-        return keyQueue.removeFirst()
+        keyLock.withLock { keyQueue.isEmpty ? "" : keyQueue.removeFirst() }
     }
 
-    public func resetData() {
-        dataItems = []
+    // MARK: - DATA
+
+    public func loadData(_ items: [QBValue], lineStarts: [(line: Int, index: Int)], labelStarts: [String: Int]) {
+        dataItems = items
         dataPointer = 0
-        dataLineStarts = []
-    }
-
-    public var dataCount: Int { dataItems.count }
-
-    public func registerDataLine(_ lineNumber: Int) {
-        dataLineStarts.append((line: lineNumber, index: dataItems.count))
-    }
-
-    public func appendData(_ values: [QBValue]) {
-        dataItems.append(contentsOf: values)
+        dataLineStarts = lineStarts
+        dataLabelStarts = labelStarts
     }
 
     public func readNext() throws -> QBValue {
         guard dataPointer < dataItems.count else {
             throw QBError.runtime("Out of DATA")
         }
-        let value = dataItems[dataPointer]
-        dataPointer += 1
-        return value
+        defer { dataPointer += 1 }
+        return dataItems[dataPointer]
     }
 
-    public func restore(pointer: Int) {
-        dataPointer = max(0, min(pointer, dataItems.count))
-    }
-
-    public func restoreToLine(_ line: Int) {
-        if let match = dataLineStarts.first(where: { $0.line >= line }) {
-            dataPointer = match.index
-        } else {
-            dataPointer = dataItems.count
+    public func restore(to target: JumpTarget?) throws {
+        switch target {
+        case nil:
+            dataPointer = 0
+        case .lineNumber(let line)?:
+            dataPointer = dataLineStarts.first { $0.line >= line }?.index ?? dataItems.count
+        case .label(let name)?:
+            guard let index = dataLabelStarts[name] else {
+                throw QBError.runtime("Label \(name) not found")
+            }
+            dataPointer = index
         }
     }
+
+    // MARK: - Random numbers and time
 
     public func seedRandom(_ seed: Int? = nil) {
         if let seed {
@@ -346,30 +300,25 @@ public final class Environment: @unchecked Sendable {
         return value
     }
 
+    /// Seconds since midnight, like TIMER in QuickBASIC.
     public func timerSeconds() -> Double {
-        Date().timeIntervalSince(programStartTime)
+        let now = Date()
+        return now.timeIntervalSince(Calendar.current.startOfDay(for: now))
     }
 
-    public func allScalarSnapshot() -> [String: QBValue] {
-        var result = scalars
-        for (key, value) in constants {
-            result[key] = value
-        }
-        return result
-    }
+    // MARK: - Debugger
 
+    /// `name` is what the user typed, so it may be lowercase or carry a numeric suffix.
     public func watchValue(name: String) -> String {
-        let key = name.uppercased()
-        if let constant = constants[key] {
-            return constant.asString
-        }
-        if let value = try? getVariable(key) {
-            return value.asString
-        }
-        return "0"
+        let (key, _) = splitTypeSuffix(name)
+        return (try? getVariable(key))?.asString ?? "0"
     }
 
-    private func coerce(_ value: QBValue, to type: QBType) -> QBValue {
+    /// Converts a value to a declared type, or reports a type mismatch naming the variable.
+    func coerce(_ value: QBValue, to type: QBType, name: String) throws -> QBValue {
+        if case .string(let text) = value, type.isNumeric, Double(text) == nil {
+            throw QBError.runtime("Type mismatch: \(name) holds a number, not text")
+        }
         switch type {
         case .integer: return .integer(value.asInt)
         case .long: return .long(value.asInt)
@@ -377,20 +326,23 @@ public final class Environment: @unchecked Sendable {
         case .double: return .double(value.asDouble)
         case .string: return .string(value.asString)
         case .variant: return value
-        case .userType:
-            if case .record = value { return value }
+        case .userType(let typeName):
+            guard case .record(typeName, _) = value else {
+                throw QBError.runtime("Type mismatch: \(name) needs a \(typeName) record")
+            }
             return value
         }
     }
 }
 
 public final class QBArray: @unchecked Sendable {
-    private let type: QBType
+    private static let maximumElements = 4_000_000
+    public let type: QBType
     private let lowerBounds: [Int]
     private let upperBounds: [Int]
     private var storage: [QBValue]
 
-    public init(type: QBType, bounds: [Int], optionBase: Int = 0) throws {
+    public init(type: QBType, bounds: [Int], initialValue: QBValue? = nil) throws {
         guard bounds.count % 2 == 0 else {
             throw QBError.runtime("Invalid DIM bounds")
         }
@@ -398,20 +350,23 @@ public final class QBArray: @unchecked Sendable {
         var lowers: [Int] = []
         var uppers: [Int] = []
         for i in stride(from: 0, to: bounds.count, by: 2) {
-            let lower = bounds[i]
-            let upper = bounds[i + 1]
-            // When parser only supplies upper bounds as pairs (base, upper)
-            lowers.append(lower)
-            uppers.append(upper)
+            guard bounds[i] <= bounds[i + 1] else {
+                throw QBError.runtime("Subscript out of range: DIM from \(bounds[i]) TO \(bounds[i + 1])")
+            }
+            lowers.append(bounds[i])
+            uppers.append(bounds[i + 1])
         }
-        // If a single upper was passed as [base, upper] from executor with optionBase
-        _ = optionBase
         self.lowerBounds = lowers
         self.upperBounds = uppers
-        let count = zip(lowers, uppers).reduce(1) { partial, pair in
-            partial * max(0, pair.1 - pair.0 + 1)
+        var count = 1
+        for (lower, upper) in zip(lowers, uppers) {
+            let (product, overflow) = count.multipliedReportingOverflow(by: upper - lower + 1)
+            guard !overflow, product <= Self.maximumElements else {
+                throw QBError.runtime("Array is too large")
+            }
+            count = product
         }
-        self.storage = Array(repeating: defaultValue(for: type), count: max(count, 0))
+        self.storage = Array(repeating: initialValue ?? defaultValue(for: type), count: count)
     }
 
     public func get(_ indices: [Int]) throws -> QBValue {
@@ -451,7 +406,7 @@ public final class QBArray: @unchecked Sendable {
             let lower = lowerBounds[i]
             let upper = upperBounds[i]
             guard index >= lower && index <= upper else {
-                throw QBError.runtime("Subscript out of range")
+                throw QBError.runtime("Subscript out of range: \(index) is not in \(lower) TO \(upper)")
             }
             offset += (index - lower) * multiplier
             multiplier *= (upper - lower + 1)

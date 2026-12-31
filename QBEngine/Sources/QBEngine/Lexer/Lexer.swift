@@ -12,8 +12,10 @@ public struct Lexer: Sendable {
     private var line: Int = 1
     private var column: Int = 1
 
-    public init(source: String) {
+    /// - Parameter startLine: editor line of the first source line, so tokens report real positions.
+    public init(source: String, startLine: Int = 1) {
         self.source = source
+        self.line = startLine
         self.chars = Array(source)
     }
 
@@ -61,10 +63,26 @@ public struct Lexer: Sendable {
             return readIdentifierOrKeyword(startLine: startLine, startColumn: startColumn)
         }
 
-        // File-number prefix: #1 → integer 1
+        // File-number prefix: #1
         if ch == "#", let next = peekNext(), next.isNumber {
             advance()
-            return readNumber(startLine: startLine, startColumn: startColumn)
+            var digits = ""
+            while index < chars.count, chars[index].isNumber {
+                digits.append(chars[index])
+                advance()
+            }
+            return Token(kind: .fileNumber(Int(digits) ?? 0), line: startLine, column: startColumn)
+        }
+
+        // Hex and octal literals: &HFF, &O17
+        if ch == "&", let next = peekNext(), "HhOo".contains(next) {
+            return readRadixNumber(startLine: startLine, startColumn: startColumn)
+        }
+
+        // `?` is shorthand for PRINT
+        if ch == "?" {
+            advance()
+            return Token(kind: .keyword(.print), line: startLine, column: startColumn)
         }
 
         switch ch {
@@ -154,6 +172,43 @@ public struct Lexer: Sendable {
         return Token(kind: .string(value), line: startLine, column: startColumn)
     }
 
+    private mutating func readRadixNumber(startLine: Int, startColumn: Int) -> Token {
+        advance()
+        let radix = chars[index].lowercased() == "h" ? 16 : 8
+        advance()
+        var digits = ""
+        while index < chars.count, chars[index].isHexDigit {
+            digits.append(chars[index])
+            advance()
+        }
+        guard let value = Int(digits, radix: radix) else {
+            return Token(kind: .error("Invalid number '&\(digits)'"), line: startLine, column: startColumn)
+        }
+        return Token(kind: .integer(value), line: startLine, column: startColumn)
+    }
+
+    /// Consumes an exponent (`E3`, `D-2`) if one directly follows the mantissa.
+    private mutating func readExponent() -> String? {
+        guard index < chars.count, "EeDd".contains(chars[index]) else { return nil }
+        var lookahead = index + 1
+        if lookahead < chars.count, chars[lookahead] == "+" || chars[lookahead] == "-" { lookahead += 1 }
+        guard lookahead < chars.count, chars[lookahead].isNumber else { return nil }
+        var text = "e"
+        advance()
+        while index < chars.count, chars[index].isNumber || (text.count == 1 && "+-".contains(chars[index])) {
+            text.append(chars[index])
+            advance()
+        }
+        return text
+    }
+
+    /// Consumes a literal type suffix (`5%`, `2.5#`) unless it starts something else, like `5#1`.
+    private mutating func skipLiteralSuffix() {
+        guard index < chars.count, "%&!#".contains(chars[index]) else { return }
+        if let next = peekNext(), next.isLetter || next.isNumber { return }
+        advance()
+    }
+
     private mutating func readNumber(startLine: Int, startColumn: Int) -> Token {
         var hasDot = false
         var text = ""
@@ -163,7 +218,7 @@ public struct Lexer: Sendable {
             if ch.isNumber {
                 text.append(ch)
                 advance()
-            } else if ch == "." && !hasDot && peekNext().map(\.isNumber) == true {
+            } else if ch == "." && !hasDot && peekNext() != "." {
                 hasDot = true
                 text.append(ch)
                 advance()
@@ -172,14 +227,23 @@ public struct Lexer: Sendable {
             }
         }
 
+        if let exponent = readExponent() {
+            hasDot = true
+            text += exponent
+        }
+
         if hasDot {
-            if let value = Double(text) {
+            skipLiteralSuffix()
+            if text.hasSuffix(".") { text.append("0") }
+            if text.hasPrefix(".") { text = "0" + text }
+            if let value = Double(text.replacingOccurrences(of: ".e", with: ".0e")) {
                 return Token(kind: .float(value), line: startLine, column: startColumn)
             }
         } else if let value = Int(text) {
             if index < chars.count && chars[index].isLetter {
                 return Token(kind: .lineNumber(value), line: startLine, column: startColumn)
             }
+            skipLiteralSuffix()
             return Token(kind: .integer(value), line: startLine, column: startColumn)
         }
 
@@ -241,5 +305,28 @@ public struct Lexer: Sendable {
         guard index < chars.count, chars[index] == expected else { return false }
         advance()
         return true
+    }
+}
+
+extension Lexer {
+    /// Tokens of a single source line, without the trailing newline / EOF markers.
+    static func lineTokens(_ source: String, sourceLine: Int = 1) -> [Token] {
+        var lexer = Lexer(source: source, startLine: sourceLine)
+        return lexer.tokenize().filter { $0.kind != .newline && $0.kind != .eof }
+    }
+}
+
+extension QBType {
+    /// The type named after `AS`: a built-in type or a user-defined TYPE.
+    init?(typeToken token: Token) {
+        switch token.kind {
+        case .keyword(.integer): self = .integer
+        case .keyword(.long): self = .long
+        case .keyword(.single): self = .single
+        case .keyword(.double): self = .double
+        case .keyword(.string): self = .string
+        case .identifier(let raw): self = .userType(splitTypeSuffix(raw).0)
+        default: return nil
+        }
     }
 }
