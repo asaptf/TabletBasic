@@ -19,6 +19,7 @@ public indirect enum Expr: Sendable {
     case unary(UnaryOp, Expr)
     case binary(BinaryOp, Expr, Expr)
     case function(String, [Expr])
+    case arrayElement(String, QBType, [Expr])
 }
 
 public enum UnaryOp: String, Sendable {
@@ -43,23 +44,20 @@ public enum Separator: Sendable {
     case semicolon, comma
 }
 
+public enum CaseTest: Sendable {
+    case value(Expr)
+    case range(Expr, Expr)
+    case compare(BinaryOp, Expr)
+}
+
 public struct CaseClause: Sendable {
-    public let values: [Expr]?
-    public let isCompare: BinaryOp?
-    public let compareValue: Expr?
+    /// Any matching test selects the clause. Empty for `CASE ELSE`.
+    public let tests: [CaseTest]
     public let isElse: Bool
     public let statements: [Statement]
 
-    public init(
-        values: [Expr]? = nil,
-        isCompare: BinaryOp? = nil,
-        compareValue: Expr? = nil,
-        isElse: Bool = false,
-        statements: [Statement]
-    ) {
-        self.values = values
-        self.isCompare = isCompare
-        self.compareValue = compareValue
+    public init(tests: [CaseTest] = [], isElse: Bool = false, statements: [Statement]) {
+        self.tests = tests
         self.isElse = isElse
         self.statements = statements
     }
@@ -85,6 +83,36 @@ public struct TypeDef: Sendable, Equatable {
     }
 }
 
+/// A graphics coordinate, optionally relative to the last point: `STEP (dx, dy)`.
+public struct PointExpr: Sendable {
+    public let x: Expr
+    public let y: Expr
+    public let isStep: Bool
+
+    public init(x: Expr, y: Expr, isStep: Bool = false) {
+        self.x = x
+        self.y = y
+        self.isStep = isStep
+    }
+}
+
+public struct DimItem: Sendable {
+    public let name: String
+    public let type: QBType
+    /// Empty for scalars. A nil lower bound means "use OPTION BASE".
+    public let bounds: [(lower: Expr?, upper: Expr)]
+
+    public init(name: String, type: QBType, bounds: [(lower: Expr?, upper: Expr)]) {
+        self.name = name
+        self.type = type
+        self.bounds = bounds
+    }
+}
+
+public enum PutMode: Sendable {
+    case pset, preset, and, or, xor
+}
+
 public enum LineBoxStyle: Sendable, Equatable {
     case none
     case box
@@ -98,13 +126,13 @@ public enum FileMode: String, Sendable {
 public indirect enum Statement: Sendable {
     case rem(String)
     case print([PrintItem])
-    case printUsing(String, [Expr])
+    case printUsing(Expr, [Expr])
     case input([String], [Expr]?)
     case lineInput(String?, Expr)
     case letStmt(Expr, Expr)
     case ifStmt(Expr, [Statement], [Statement]?)
     case forLoop(String, QBType, Expr, Expr, Expr?, [Statement])
-    case next(String?)
+    case next([String])
     case whileLoop(Expr, [Statement])
     case wend
     case doLoop(DoMode, Expr?, [Statement])
@@ -114,27 +142,34 @@ public indirect enum Statement: Sendable {
     case gosub(JumpTarget)
     case `return`
     case end, stop
-    case dim(String, QBType, [Expr])
-    case dimAs(String, QBType, [Expr])
+    case dim([DimItem], shared: Bool)
+    case erase([String])
     case defType(QBType, String, String?)
     case data([Expr])
     case read([Expr])
-    case restore(Expr?)
+    case restore(JumpTarget?)
     case onGoto(Expr, [JumpTarget])
     case onGosub(Expr, [JumpTarget])
     case randomize(Expr?)
     case cls
-    case screen(Expr, Expr?, Expr?)
-    case color(Expr, Expr?, Expr?)
-    case locate(Expr, Expr?)
-    case pset(Expr, Expr, Expr?)
-    case preset(Expr, Expr, Expr?)
-    case line(Expr, Expr, Expr?, Expr?, Expr?, LineBoxStyle)
-    case circle(Expr, Expr, Expr, Expr?, Expr?, Expr?)
-    case paint(Expr, Expr, Expr?, Expr?)
+    /// SCREEN mode, colorSwitch, activePage, visiblePage
+    case screen([Expr?])
+    case color(Expr?, Expr?)
+    case locate(Expr?, Expr?)
+    case pset(PointExpr, Expr?)
+    case preset(PointExpr, Expr?)
+    /// A nil start point continues from the last point: `LINE -(x, y)`.
+    case line(PointExpr?, PointExpr, Expr?, LineBoxStyle)
+    case circle(center: PointExpr, radius: Expr, color: Expr?, start: Expr?, end: Expr?, aspect: Expr?)
+    case paint(PointExpr, Expr?, Expr?)
     case draw(Expr)
-    case getSprite(Expr, Expr, Expr, Expr, String)
-    case putSprite(Expr, Expr, String)
+    case getSprite(PointExpr, PointExpr, String)
+    case putSprite(PointExpr, String, PutMode)
+    /// PALETTE with no arguments restores the default colors.
+    case palette(Expr?, Expr?)
+    /// WINDOW with no arguments restores pixel coordinates.
+    case window(flipped: Bool, corners: [Expr])
+    case pcopy(Expr, Expr)
     case constDecl([(String, QBType, Expr)])
     case swap(Expr, Expr)
     case optionBase(Int)
@@ -150,12 +185,14 @@ public indirect enum Statement: Sendable {
     case declare(String, ProcedureKind)
     case typeDef(TypeDef)
     case beep
-    case sleep(Expr)
+    case sleep(Expr?)
     case assign(Expr, Expr)
     case selectCase(Expr, [CaseClause])
     case callProcedure(String, [Expr])
     case exitSub
     case exitFunction
+    /// Start of an editor line inside a block body (IF / SELECT CASE).
+    case lineMark(sourceLine: Int, lineNumber: Int?)
 }
 
 public indirect enum DoMode: Sendable {
@@ -178,8 +215,6 @@ public struct ProgramLine: Sendable {
 
 public struct ParsedProgram: Sendable {
     public let lines: [ProgramLine]
-    public let lineIndex: [Int: Int]
-    public let labelIndex: [String: Int]
     public let procedures: [String: ProcedureDef]
     public let typeDefs: [String: TypeDef]
 
@@ -191,19 +226,5 @@ public struct ParsedProgram: Sendable {
         self.lines = lines
         self.procedures = procedures
         self.typeDefs = typeDefs
-        var index: [Int: Int] = [:]
-        var labels: [String: Int] = [:]
-        for (i, line) in lines.enumerated() {
-            if let num = line.lineNumber {
-                index[num] = i
-            }
-            for statement in line.statements {
-                if case .label(let name) = statement {
-                    labels[name.uppercased()] = i
-                }
-            }
-        }
-        self.lineIndex = index
-        self.labelIndex = labels
     }
 }

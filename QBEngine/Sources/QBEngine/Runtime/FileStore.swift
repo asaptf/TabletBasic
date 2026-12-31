@@ -137,6 +137,14 @@ public final class FileStore: @unchecked Sendable {
         return value.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
     }
 
+    /// EOF(n): true once everything in the file has been read.
+    public func isAtEnd(_ handle: Int) throws -> Bool {
+        guard let file = openFiles[handle] else {
+            throw QBError.runtime("File #\(handle) not open")
+        }
+        return file.readOffset >= file.buffer.endIndex
+    }
+
     public func readFileContents(_ path: String) throws -> String {
         let url = resolve(path: path)
         return try String(contentsOf: url, encoding: .utf8)

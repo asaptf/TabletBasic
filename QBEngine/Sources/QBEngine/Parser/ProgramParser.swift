@@ -9,22 +9,21 @@ public struct ProgramParser {
     public mutating func parse(source: String) throws -> ParsedProgram {
         let rawLines = source
             .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(String.init)
 
         let (afterTypes, typeDefs) = try TypeExtractor.extract(from: rawLines)
         let (mainLines, procedureDefs) = try ProcedureExtractor.extract(from: afterTypes)
-        let procedureMap = Dictionary(
-            uniqueKeysWithValues: procedureDefs.map { ($0.name.uppercased(), $0) }
-        )
-        let typeMap = Dictionary(uniqueKeysWithValues: typeDefs.map { ($0.name.uppercased(), $0) })
+        var procedureMap: [String: ProcedureDef] = [:]
+        for procedure in procedureDefs {
+            guard procedureMap.updateValue(procedure, forKey: procedure.name) == nil else {
+                throw QBError.syntax("Duplicate procedure \(procedure.name) at line \(procedure.sourceLine)")
+            }
+        }
+        let typeMap = Dictionary(typeDefs.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
         activeProcedures = Set(procedureMap.keys)
-        activeFunctions = Set(
-            procedureMap.values
-                .filter { $0.kind == .function }
-                .map(\.name)
-        )
-        // DECLARE lines are no-ops; still parse as statements when present in main
+        activeFunctions = Set(procedureMap.values.filter { $0.kind == .function }.map(\.name))
         let programLines = try parsePhysicalLines(mainLines)
         return ParsedProgram(lines: programLines, procedures: procedureMap, typeDefs: typeMap)
     }
@@ -32,311 +31,277 @@ public struct ProgramParser {
     /// Parses lines that already carry original 1-based physical `sourceLine` values.
     mutating func parsePhysicalLines(
         _ physicalLines: [PhysicalLine],
-        knownProcedures: Set<String>? = nil,
-        knownFunctions: Set<String>? = nil
+        knownProcedures: Set<String>,
+        knownFunctions: Set<String>
     ) throws -> [ProgramLine] {
-        let savedProcedures = activeProcedures
-        let savedFunctions = activeFunctions
-        if let knownProcedures {
-            activeProcedures = knownProcedures
-        }
-        if let knownFunctions {
-            activeFunctions = knownFunctions
-        }
-        defer {
-            activeProcedures = savedProcedures
-            activeFunctions = savedFunctions
-        }
+        activeProcedures = knownProcedures
+        activeFunctions = knownFunctions
+        return try parsePhysicalLines(physicalLines)
+    }
+
+    private func parsePhysicalLines(_ lines: [PhysicalLine]) throws -> [ProgramLine] {
         var programLines: [ProgramLine] = []
         var index = 0
-        while index < physicalLines.count {
-            let current = physicalLines[index]
-            let trimmed = current.text.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
+        while index < lines.count {
+            let line = lines[index]
+            var parser = lineParser(for: line)
+            switch parser.blockKeyword {
+            case .none where parser.isEmpty:
                 index += 1
-                continue
-            }
-
-            if ControlBlockFolder.isSelectCaseStart(trimmed) {
-                let (statement, consumed, sourceLine) = try parseSelectCaseBlock(
-                    physicalLines,
-                    start: index
-                )
+            case .none:
+                programLines.append(try located(line) { try parser.parseLine() })
+                index += 1
+            case .ifStart:
+                let lineNumber = parser.takeLineNumber()
+                let (statement, consumed) = try parseIfBlock(lines, start: index)
                 programLines.append(
-                    ProgramLine(lineNumber: nil, statements: [statement], sourceLine: sourceLine)
+                    ProgramLine(lineNumber: lineNumber, statements: [statement], sourceLine: line.sourceLine)
                 )
                 index += consumed
-                continue
-            }
-
-            if ControlBlockFolder.isBlockIfStart(trimmed) {
-                let (statement, consumed) = try parseIfBlock(physicalLines, start: index)
+            case .selectStart:
+                let lineNumber = parser.takeLineNumber()
+                let (statement, consumed) = try parseSelectCaseBlock(lines, start: index)
                 programLines.append(
-                    ProgramLine(lineNumber: nil, statements: [statement], sourceLine: current.sourceLine)
+                    ProgramLine(lineNumber: lineNumber, statements: [statement], sourceLine: line.sourceLine)
                 )
                 index += consumed
-                continue
+            case .elseIf, .else:
+                throw QBError.syntax("ELSE without IF at line \(line.sourceLine)")
+            case .endIf:
+                throw QBError.syntax("END IF without block IF at line \(line.sourceLine)")
+            case .caseClause:
+                throw QBError.syntax("CASE without SELECT CASE at line \(line.sourceLine)")
+            case .endSelect:
+                throw QBError.syntax("END SELECT without SELECT CASE at line \(line.sourceLine)")
             }
-
-            let foldedTrimmed = current.text.trimmingCharacters(in: .whitespaces)
-            if foldedTrimmed.isEmpty {
-                index += 1
-                continue
-            }
-
-            var lexer = Lexer(source: current.text)
-            let tokens = lexer.tokenize().filter { token in
-                if case .newline = token.kind { return false }
-                if case .eof = token.kind { return false }
-                return true
-            }
-
-            if tokens.isEmpty {
-                index += 1
-                continue
-            }
-
-            var parser = LineParser(
-                tokens: tokens,
-                sourceLine: current.sourceLine,
-                knownProcedures: activeProcedures,
-                knownFunctions: activeFunctions
-            )
-            let line = try parser.parseLine()
-            programLines.append(line)
-            index += 1
         }
-
         return programLines
     }
 
-    func parseIfBlock(_ lines: [PhysicalLine], start: Int) throws -> (Statement, Int) {
-        let headerLine = lines[start]
-        let header = headerLine.text.trimmingCharacters(in: .whitespaces)
-        let headerTokens = tokenizeLine(header)
-        var headerParser = LineParser(tokens: headerTokens, sourceLine: headerLine.sourceLine)
-        let firstCondition = try headerParser.parseIfHeaderCondition()
+    private func parseIfBlock(_ lines: [PhysicalLine], start: Int) throws -> (Statement, Int) {
+        let header = lines[start]
+        var headerParser = lineParser(for: header)
+        let firstCondition = try located(header) { try headerParser.parseIfHeaderCondition() }
 
-        var clauses: [(condition: Expr, lines: [PhysicalLine])] = [(firstCondition, [])]
-        var elseLines: [PhysicalLine] = []
+        var clauses: [(condition: Expr, body: [Statement])] = [(firstCondition, [])]
+        var elseBody: [Statement]?
+        var segment: [PhysicalLine] = []
+        var pending: [Statement] = []
+
+        // Closes the current branch: statements after THEN/ELSE on its own line, then the lines below.
+        func flush() throws {
+            let body = pending + (try parseBlockBody(segment))
+            if elseBody != nil {
+                elseBody? += body
+            } else {
+                clauses[clauses.count - 1].body = body
+            }
+            segment = []
+            pending = []
+        }
+
         var index = start + 1
-        var inElse = false
-
+        var depth = 0
         while index < lines.count {
             let line = lines[index]
-            let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                index += 1
-                continue
-            }
-
-            let upper = trimmed.uppercased()
-            if upper.hasPrefix("END IF") || upper == "ENDIF" {
-                index += 1
-                break
-            }
-
-            if upper.hasPrefix("ELSEIF ") {
-                let condition = try parseElseIfCondition(trimmed, sourceLine: line.sourceLine)
-                clauses.append((condition, []))
-                inElse = false
-                index += 1
-                continue
-            }
-
-            if upper == "ELSE" || upper.hasPrefix("ELSE ") {
-                inElse = true
-                if upper.hasPrefix("ELSE ") {
-                    let afterElse = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                    if !afterElse.isEmpty {
-                        elseLines.append(PhysicalLine(text: String(afterElse), sourceLine: line.sourceLine))
-                    }
-                }
-                index += 1
-                continue
-            }
-
-            if inElse {
-                elseLines.append(PhysicalLine(text: trimmed, sourceLine: line.sourceLine))
-            } else {
-                clauses[clauses.count - 1].lines.append(PhysicalLine(text: trimmed, sourceLine: line.sourceLine))
-            }
+            var parser = lineParser(for: line)
+            let keyword = parser.blockKeyword
             index += 1
-        }
 
-        var trailingElse: [Statement]? = elseLines.isEmpty ? nil : try parseStatementPhysicalLines(elseLines)
-        for clause in clauses.reversed() {
-            let body = try parseStatementPhysicalLines(clause.lines)
-            trailingElse = [.ifStmt(clause.condition, body, trailingElse)]
+            if depth == 0, keyword == .endIf {
+                try flush()
+                var result = elseBody
+                for clause in clauses.reversed() {
+                    result = [.ifStmt(clause.condition, clause.body, result)]
+                }
+                return (result![0], index - start)
+            }
+            if depth == 0, keyword == .elseIf || keyword == .else {
+                guard elseBody == nil else {
+                    throw QBError.syntax("ELSE must be the last branch of IF, line \(line.sourceLine)")
+                }
+                try flush()
+                try located(line) {
+                    if keyword == .elseIf {
+                        clauses.append((try parser.parseElseIfHeaderCondition(), []))
+                    } else {
+                        try parser.skipElse()
+                        elseBody = []
+                    }
+                    pending = [.lineMark(sourceLine: line.sourceLine, lineNumber: nil)]
+                        + (try parser.parseStatementList())
+                }
+                continue
+            }
+            if keyword == .ifStart { depth += 1 }
+            if keyword == .endIf { depth -= 1 }
+            segment.append(line)
         }
-        guard let statement = trailingElse?.first else {
-            throw QBError.syntax("Empty IF block at line \(headerLine.sourceLine)")
-        }
-        return (statement, index - start)
+        throw QBError.syntax("Block IF without END IF at line \(header.sourceLine)")
     }
 
-    private func parseElseIfCondition(_ line: String, sourceLine: Int) throws -> Expr {
-        let tokens = tokenizeLine(line)
-        var parser = LineParser(tokens: tokens, sourceLine: sourceLine)
-        return try parser.parseElseIfHeaderCondition()
-    }
-
-    private func parseSelectCaseBlock(
-        _ lines: [PhysicalLine],
-        start: Int
-    ) throws -> (Statement, Int, Int) {
-        let headerLine = lines[start]
-        let header = headerLine.text.trimmingCharacters(in: .whitespaces)
-        let headerTokens = tokenizeLine(header)
-        var headerParser = LineParser(tokens: headerTokens, sourceLine: headerLine.sourceLine)
-        let selector = try headerParser.parseSelectCaseHeader()
+    private func parseSelectCaseBlock(_ lines: [PhysicalLine], start: Int) throws -> (Statement, Int) {
+        let header = lines[start]
+        var headerParser = lineParser(for: header)
+        let selector = try located(header) { try headerParser.parseSelectCaseHeader() }
 
         var clauses: [CaseClause] = []
-        var index = start + 1
-        var currentCaseLines: [PhysicalLine] = []
-        var currentCaseHeader: String?
-        var currentCaseSourceLine = headerLine.sourceLine
+        var current: (tests: [CaseTest], isElse: Bool, inline: [Statement])?
+        var segment: [PhysicalLine] = []
 
-        func flushCase() throws {
-            guard let headerText = currentCaseHeader else { return }
-            let statements = try parseStatementPhysicalLines(currentCaseLines)
-            clauses.append(try parseCaseClause(header: headerText, statements: statements))
-            currentCaseHeader = nil
-            currentCaseLines = []
+        func flush() throws {
+            let body = try parseBlockBody(segment)
+            segment = []
+            guard let clause = current else { return }
+            clauses.append(CaseClause(tests: clause.tests, isElse: clause.isElse, statements: clause.inline + body))
         }
 
+        var index = start + 1
+        var depth = 0
         while index < lines.count {
             let line = lines[index]
-            let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                index += 1
-                continue
-            }
-
-            if ControlBlockFolder.isEndSelect(trimmed) {
-                try flushCase()
-                index += 1
-                break
-            }
-
-            let upper = trimmed.uppercased()
-            if upper.hasPrefix("CASE ") || upper == "CASE ELSE" {
-                try flushCase()
-                currentCaseHeader = trimmed
-                currentCaseSourceLine = line.sourceLine
-                index += 1
-                continue
-            }
-
-            currentCaseLines.append(PhysicalLine(text: trimmed, sourceLine: line.sourceLine))
+            var parser = lineParser(for: line)
+            let keyword = parser.blockKeyword
             index += 1
-        }
 
-        _ = currentCaseSourceLine
-        return (.selectCase(selector, clauses), index - start, headerLine.sourceLine)
-    }
-
-    private func parseStatementPhysicalLines(_ lines: [PhysicalLine]) throws -> [Statement] {
-        var statements: [Statement] = []
-        for line in lines {
-            let tokens = tokenizeLine(line.text)
-            var parser = LineParser(
-                tokens: tokens,
-                sourceLine: line.sourceLine,
-                knownProcedures: activeProcedures,
-                knownFunctions: activeFunctions
-            )
-            repeat {
-                statements.append(try parser.parseStatement())
-            } while parser.takeColonIfPresent()
-        }
-        return statements
-    }
-
-    private func parseCaseClause(header: String, statements: [Statement]) throws -> CaseClause {
-        let upper = header.uppercased().trimmingCharacters(in: .whitespaces)
-        if upper == "CASE ELSE" {
-            return CaseClause(isElse: true, statements: statements)
-        }
-
-        guard upper.hasPrefix("CASE ") else {
-            throw QBError.syntax("Expected CASE clause, got '\(header)'")
-        }
-
-        let body = header.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        let bodyUpper = body.uppercased()
-        if bodyUpper.hasPrefix("IS ") {
-            let compareBody = body.dropFirst(3).trimmingCharacters(in: .whitespaces)
-            let tokens = tokenizeLine(String(compareBody))
-            var parser = ExpressionParser(tokens: tokens, knownFunctions: activeFunctions)
-            let (op, rhs, consumed) = try parser.parseCaseIsComparison()
-            if consumed < tokens.count {
-                throw QBError.syntax("Unexpected tokens after CASE IS comparison")
+            if depth == 0, keyword == .endSelect {
+                try flush()
+                return (.selectCase(selector, clauses), index - start)
             }
-            return CaseClause(isCompare: op, compareValue: rhs, statements: statements)
+            if depth == 0, keyword == .caseClause {
+                try flush()
+                try located(line) {
+                    let (tests, isElse) = try parser.parseCaseHeader()
+                    let inline = try parser.parseStatementList()
+                    current = (
+                        tests,
+                        isElse,
+                        [.lineMark(sourceLine: line.sourceLine, lineNumber: nil)] + inline
+                    )
+                }
+                continue
+            }
+            if keyword == .selectStart { depth += 1 }
+            if keyword == .endSelect { depth -= 1 }
+            segment.append(line)
         }
-
-        let values = try parseCommaSeparatedExpressions(body)
-        return CaseClause(values: values, statements: statements)
+        throw QBError.syntax("SELECT CASE without END SELECT at line \(header.sourceLine)")
     }
 
-    private func parseCommaSeparatedExpressions(_ source: String) throws -> [Expr] {
-        let tokens = tokenizeLine(source)
-        var parser = ExpressionParser(tokens: tokens, knownFunctions: activeFunctions)
-        var values: [Expr] = []
-        repeat {
-            values.append(try parser.parseExpression())
-        } while parser.takeCommaIfPresent()
-        return values
+    private func parseBlockBody(_ lines: [PhysicalLine]) throws -> [Statement] {
+        try parsePhysicalLines(lines).flatMap { line in
+            [.lineMark(sourceLine: line.sourceLine, lineNumber: line.lineNumber)] + line.statements
+        }
     }
 
-    private func tokenizeLine(_ source: String) -> [Token] {
-        var lexer = Lexer(source: source)
-        return lexer.tokenize().filter { token in
-            if case .newline = token.kind { return false }
-            if case .eof = token.kind { return false }
-            return true
+    private func lineParser(for line: PhysicalLine) -> LineParser {
+        LineParser(
+            source: line.text,
+            sourceLine: line.sourceLine,
+            knownProcedures: activeProcedures,
+            knownFunctions: activeFunctions
+        )
+    }
+
+    /// Makes sure every syntax error names the editor line it came from.
+    private func located<T>(_ line: PhysicalLine, _ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch QBError.syntax(let message) where !message.contains("line \(line.sourceLine)") {
+            throw QBError.syntax("\(message) at line \(line.sourceLine)")
         }
     }
 }
 
+/// Lines that open, split or close a multi-line IF / SELECT CASE block.
+private enum BlockKeyword {
+    case ifStart, elseIf, `else`, endIf
+    case selectStart, caseClause, endSelect
+}
+
 private struct LineParser {
-    private var tokens: [Token]
+    private let source: String
+    private let tokens: [Token]
     private var pos: Int = 0
     private let sourceLine: Int
     private let knownProcedures: Set<String>
     private let knownFunctions: Set<String>
 
     init(
-        tokens: [Token],
+        source: String,
         sourceLine: Int,
         knownProcedures: Set<String> = [],
         knownFunctions: Set<String> = []
     ) {
-        self.tokens = tokens
+        self.source = source
+        self.tokens = Lexer.lineTokens(source, sourceLine: sourceLine)
         self.sourceLine = sourceLine
         self.knownProcedures = knownProcedures
         self.knownFunctions = knownFunctions
     }
 
-    mutating func parseLine() throws -> ProgramLine {
-        var lineNumber: Int?
-        if let token = peek(), case .lineNumber(let num) = token.kind {
-            lineNumber = num
+    var isEmpty: Bool { tokens.isEmpty }
+
+    var blockKeyword: BlockKeyword? {
+        var lookahead = self
+        _ = lookahead.takeLineNumber()
+        let rest = lookahead.tokens[lookahead.pos...]
+        guard let first = rest.first else { return nil }
+        let second = rest.dropFirst().first?.kind
+        switch first.kind {
+        case .keyword(.if): return rest.last?.kind == .keyword(.then) ? .ifStart : nil
+        case .keyword(.elseif): return .elseIf
+        case .keyword(.else): return .else
+        case .keyword(.select): return .selectStart
+        case .keyword(.case): return .caseClause
+        case .keyword(.end) where second == .keyword(.if): return .endIf
+        case .keyword(.end) where second == .keyword(.select): return .endSelect
+        case .identifier(let raw) where raw.uppercased() == "ENDIF": return .endIf
+        case .identifier(let raw) where raw.uppercased() == "ENDSELECT": return .endSelect
+        default: return nil
+        }
+    }
+
+    mutating func takeLineNumber() -> Int? {
+        switch peek()?.kind {
+        case .lineNumber(let number):
             advance()
-        } else if let token = peek(), case .integer(let num) = token.kind {
-            if let next = tokens[safe: pos + 1], isStatementStart(next) {
-                lineNumber = num
+            return number
+        case .integer(let number):
+            guard pos == 0, let next = tokens[safe: 1], isStatementStart(next) else { return nil }
+            advance()
+            return number
+        default:
+            return nil
+        }
+    }
+
+    mutating func parseLine() throws -> ProgramLine {
+        let lineNumber = takeLineNumber()
+        var statements: [Statement] = []
+        // Named label: `Foo:` at the start of a line
+        if case .identifier(let rawName)? = peek()?.kind, tokens[safe: pos + 1]?.kind == .colon {
+            let (name, _) = splitTypeSuffix(rawName)
+            if !knownProcedures.contains(name) {
                 advance()
+                statements.append(.label(name))
             }
         }
-
-        var statements: [Statement] = []
-        repeat {
-            statements.append(try parseStatement())
-        } while match(.colon)
-
+        statements += try parseStatementList()
         return ProgramLine(lineNumber: lineNumber, statements: statements, sourceLine: sourceLine)
+    }
+
+    /// Statements separated by colons, up to the end of the line or an ELSE that belongs to an outer IF.
+    mutating func parseStatementList(stopAtElse: Bool = false) throws -> [Statement] {
+        var statements: [Statement] = []
+        while true {
+            while match(.colon) {}
+            if isAtEnd() || (stopAtElse && isElseClause()) { return statements }
+            statements.append(try parseStatement())
+            if !isAtEnd(), !check(.colon), !(stopAtElse && isElseClause()) {
+                throw QBError.syntax("Unexpected \(describe(peek())) after the statement")
+            }
+        }
     }
 
     mutating func parseStatement() throws -> Statement {
@@ -345,9 +310,8 @@ private struct LineParser {
         }
 
         if case .keyword(.rem) = token.kind {
-            advance()
-            let text = remainingText()
-            return .rem(text)
+            pos = tokens.count
+            return .rem("")
         }
 
         if case .keyword(.let) = token.kind {
@@ -361,22 +325,20 @@ private struct LineParser {
         if case .keyword(.print) = token.kind {
             advance()
             if matchKeyword(.using) {
-                guard case .string(let format)? = peek()?.kind else {
-                    throw QBError.syntax("Expected format string after PRINT USING")
-                }
-                advance()
+                let format = try parseExpression()
                 _ = match(.semicolon)
                 var values: [Expr] = []
                 if !isAtEnd() && !check(.colon) {
                     values.append(try parseExpression())
-                    while match(.comma) {
+                    while match(.comma) || match(.semicolon) {
+                        if isAtEnd() || check(.colon) || isElseClause() { break }
                         values.append(try parseExpression())
                     }
                 }
                 return .printUsing(format, values)
             }
             // PRINT #n, ...
-            if case .integer(let handle)? = peek()?.kind {
+            if case .fileNumber(let handle)? = peek()?.kind {
                 advance()
                 _ = match(.comma)
                 return .printHash(handle, try parsePrintList())
@@ -387,7 +349,7 @@ private struct LineParser {
         if case .keyword(.input) = token.kind {
             advance()
             // INPUT #n, varlist
-            if case .integer(let handle)? = peek()?.kind {
+            if case .fileNumber(let handle)? = peek()?.kind {
                 advance()
                 _ = match(.comma)
                 return .inputHash(handle, try parseVariableList())
@@ -398,7 +360,7 @@ private struct LineParser {
         // LINE INPUT #n, var
         if case .keyword(.line) = token.kind,
            let next = tokens[safe: pos + 1], case .keyword(.input) = next.kind,
-           let third = tokens[safe: pos + 2], case .integer(let handle) = third.kind {
+           let third = tokens[safe: pos + 2], case .fileNumber(let handle) = third.kind {
             advance() // LINE
             advance() // INPUT
             advance() // handle
@@ -416,7 +378,7 @@ private struct LineParser {
                 if case .string(let p)? = peek()?.kind {
                     advance()
                     prompt = p
-                    _ = match(.semicolon)
+                    if !match(.semicolon) { _ = match(.comma) }
                 }
                 let target = try parseAssignable()
                 return .lineInput(prompt, target)
@@ -433,12 +395,7 @@ private struct LineParser {
 
         if case .keyword(.next) = token.kind {
             advance()
-            if case .identifier(let rawName)? = peek()?.kind {
-                advance()
-                let (name, _) = splitTypeSuffix(rawName)
-                return .next(name)
-            }
-            return .next(nil)
+            return .next(check(anyIdentifier: true) ? try parseNameList() : [])
         }
 
         if case .keyword(.while) = token.kind {
@@ -511,6 +468,15 @@ private struct LineParser {
             return try parseDim()
         }
 
+        if case .keyword(.redim) = token.kind {
+            return try parseDim()
+        }
+
+        if case .keyword(.erase) = token.kind {
+            advance()
+            return .erase(try parseNameList())
+        }
+
         if case .keyword(.const) = token.kind {
             return try parseConst()
         }
@@ -540,12 +506,8 @@ private struct LineParser {
 
         if case .keyword(.locate) = token.kind {
             advance()
-            let row = try parseExpression()
-            var col: Expr?
-            if match(.comma) {
-                col = try parseExpression()
-            }
-            return .locate(row, col)
+            let args = try parseOptionalArguments()
+            return .locate(args[safe: 0] ?? nil, args[safe: 1] ?? nil)
         }
 
         if case .keyword(.open) = token.kind {
@@ -559,11 +521,10 @@ private struct LineParser {
             }
             var handles: [Int] = []
             repeat {
-                if case .integer(let n)? = peek()?.kind {
+                if case .fileNumber(let n)? = peek()?.kind {
                     advance()
                     handles.append(n)
-                } else if case .identifier(let raw)? = peek()?.kind, raw.hasPrefix("#"),
-                          let n = Int(raw.dropFirst()) {
+                } else if case .integer(let n)? = peek()?.kind {
                     advance()
                     handles.append(n)
                 } else {
@@ -575,20 +536,16 @@ private struct LineParser {
 
         if case .keyword(.paint) = token.kind {
             advance()
-            try consume(.lparen, message: "Expected '(' after PAINT")
-            let x = try parseExpression()
-            try consume(.comma, message: "Expected ','")
-            let y = try parseExpression()
-            try consume(.rparen, message: "Expected ')'")
+            let point = try parsePoint(after: "PAINT")
             var paintColor: Expr?
             var border: Expr?
             if match(.comma) {
-                paintColor = try parseExpression()
+                if !check(.comma) { paintColor = try parseExpression() }
                 if match(.comma) {
                     border = try parseExpression()
                 }
             }
-            return .paint(x, y, paintColor, border)
+            return .paint(point, paintColor, border)
         }
 
         if case .keyword(.draw) = token.kind {
@@ -598,40 +555,30 @@ private struct LineParser {
 
         if case .keyword(.get) = token.kind {
             advance()
-            try consume(.lparen, message: "Expected '(' after GET")
-            let x1 = try parseExpression()
-            try consume(.comma, message: "Expected ','")
-            let y1 = try parseExpression()
-            try consume(.rparen, message: "Expected ')'")
+            let from = try parsePoint(after: "GET")
             try consume(.minus, message: "Expected '-' in GET")
-            try consume(.lparen, message: "Expected '('")
-            let x2 = try parseExpression()
-            try consume(.comma, message: "Expected ','")
-            let y2 = try parseExpression()
-            try consume(.rparen, message: "Expected ')'")
+            let to = try parsePoint(after: "GET")
             try consume(.comma, message: "Expected ',' before array name")
-            guard case .identifier(let rawName)? = peek()?.kind else {
-                throw QBError.syntax("Expected sprite name in GET")
-            }
-            advance()
-            let (name, _) = splitTypeSuffix(rawName)
-            return .getSprite(x1, y1, x2, y2, name)
+            return .getSprite(from, to, try parseSpriteName(after: "GET"))
         }
 
         if case .keyword(.put) = token.kind {
             advance()
-            try consume(.lparen, message: "Expected '(' after PUT")
-            let x = try parseExpression()
-            try consume(.comma, message: "Expected ','")
-            let y = try parseExpression()
-            try consume(.rparen, message: "Expected ')'")
+            let point = try parsePoint(after: "PUT")
             try consume(.comma, message: "Expected ',' before array name")
-            guard case .identifier(let rawName)? = peek()?.kind else {
-                throw QBError.syntax("Expected sprite name in PUT")
+            let name = try parseSpriteName(after: "PUT")
+            var mode = PutMode.xor
+            if match(.comma) {
+                if matchKeyword(.pset) { mode = .pset
+                } else if matchKeyword(.preset) { mode = .preset
+                } else if matchKeyword(.and) { mode = .and
+                } else if matchKeyword(.or) { mode = .or
+                } else if matchKeyword(.xor) { mode = .xor
+                } else {
+                    throw QBError.syntax("Expected PSET, PRESET, AND, OR or XOR in PUT")
+                }
             }
-            advance()
-            let (name, _) = splitTypeSuffix(rawName)
-            return .putSprite(x, y, name)
+            return .putSprite(point, name, mode)
         }
 
         if case .keyword(.shared) = token.kind {
@@ -696,10 +643,7 @@ private struct LineParser {
 
         if case .keyword(.restore) = token.kind {
             advance()
-            if isAtEnd() {
-                return .restore(nil)
-            }
-            return .restore(try parseExpression())
+            return .restore(isAtEnd() || check(.colon) ? nil : try parseJumpTarget())
         }
 
         if case .keyword(.on) = token.kind {
@@ -721,26 +665,39 @@ private struct LineParser {
 
         if case .keyword(.screen) = token.kind {
             advance()
-            let mode = try parseExpression()
-            var color: Expr?
-            var ap: Expr?
-            if match(.comma) {
-                color = try parseExpression()
-                if match(.comma) {
-                    ap = try parseExpression()
-                }
-            }
-            return .screen(mode, color, ap)
+            return .screen(try parseOptionalArguments())
         }
 
         if case .keyword(.color) = token.kind {
             advance()
-            let fg = try parseExpression()
-            var bg: Expr?
-            if match(.comma) {
-                bg = try parseExpression()
+            let args = try parseOptionalArguments()
+            return .color(args[safe: 0] ?? nil, args[safe: 1] ?? nil)
+        }
+
+        if case .keyword(.palette) = token.kind {
+            advance()
+            let args = try parseOptionalArguments()
+            guard args.isEmpty || args.count == 2 else {
+                throw QBError.syntax("PALETTE needs a color number and a new color")
             }
-            return .color(fg, bg, nil)
+            return .palette(args[safe: 0] ?? nil, args[safe: 1] ?? nil)
+        }
+
+        if case .keyword(.pcopy) = token.kind {
+            advance()
+            let source = try parseExpression()
+            try consume(.comma, message: "Expected ',' in PCOPY")
+            return .pcopy(source, try parseExpression())
+        }
+
+        if case .keyword(.window) = token.kind {
+            advance()
+            let isScreen = matchKeyword(.screen)
+            if isAtEnd() || check(.colon) { return .window(flipped: false, corners: []) }
+            let from = try parsePoint(after: "WINDOW")
+            try consume(.minus, message: "Expected '-' in WINDOW")
+            let to = try parsePoint(after: "WINDOW")
+            return .window(flipped: !isScreen, corners: [from.x, from.y, to.x, to.y])
         }
 
         if case .keyword(.pset) = token.kind {
@@ -770,80 +727,73 @@ private struct LineParser {
 
         if case .keyword(.sleep) = token.kind {
             advance()
-            return .sleep(try parseExpression())
+            return .sleep(isAtEnd() || check(.colon) || isElseClause() ? nil : try parseExpression())
         }
 
         if case .identifier(let rawName) = token.kind {
             let (name, _) = splitTypeSuffix(rawName)
-            // Named label: Foo:
-            if tokens[safe: pos + 1]?.kind == .colon {
-                advance()
-                advance() // colon
-                return .label(name)
-            }
             if knownProcedures.contains(name),
                !knownFunctions.contains(name),
-               !check(.equals) {
+               tokens[safe: pos + 1]?.kind != .equals {
                 advance()
-                let args = try parseProcedureArguments()
+                let args = try parseProcedureArguments(isCall: false)
                 return .callProcedure(name, args)
+            }
+            switch tokens[safe: pos + 1]?.kind {
+            case .equals, .lparen, .dot:
+                break
+            default:
+                throw QBError.syntax(unknownCommandMessage(rawName))
             }
         }
 
-        // PRINT #n, ... / INPUT #n, ... when print/input already handled —
-        // handle bare assignment including field access
+        // Bare assignment, including array elements and TYPE fields
         let target = try parseAssignable()
         try consumeEquals()
         let value = try parseExpression()
         return .assign(target, value)
     }
 
+    private func unknownCommandMessage(_ name: String) -> String {
+        let base = "Unknown command '\(name)'"
+        guard let suggestion = CommandSuggester.closest(to: name) else { return base }
+        return "\(base). Did you mean \(suggestion)?"
+    }
+
+    private func describe(_ token: Token?) -> String {
+        switch token?.kind {
+        case .identifier(let name)?: return "'\(name)'"
+        case .keyword(let keyword)?: return keyword.rawValue.uppercased()
+        case .integer(let value)?, .lineNumber(let value)?: return "'\(value)'"
+        case .float(let value)?: return "'\(value)'"
+        case .string(let value)?: return "\"\(value)\""
+        case .rparen?: return "')'"
+        case .error(let message)?: return "text (\(message))"
+        case nil: return "end of line"
+        default: return "symbol"
+        }
+    }
+
     private mutating func parseIf() throws -> Statement {
         advance()
         let condition = try parseExpression()
-        try consumeKeyword(.then)
-
-        var thenStatements: [Statement] = []
-        var elseStatements: [Statement]?
-
-        if let target = try tryOptionalJumpTarget() {
-            thenStatements = [.goto(target)]
-        } else {
-            thenStatements.append(try parseStatement())
-            while !isAtEnd() && !isElseClause() {
-                guard match(.colon) else { break }
-                if isElseClause() { break }
-                thenStatements.append(try parseStatement())
-            }
+        // `IF x GOTO 100` may leave THEN out
+        if peek()?.kind != .keyword(.goto) {
+            try consumeKeyword(.then)
         }
-
-        if isElseClause() {
-            if matchKeyword(.elseif) {
-                return .ifStmt(condition, thenStatements, [.ifStmt(try parseExpressionAfterElseIf(), [], nil)])
-            }
-            consumeElseKeyword()
-            var elseBody: [Statement] = []
-            if let target = try tryOptionalJumpTarget() {
-                elseBody = [.goto(target)]
-            } else {
-                elseBody.append(try parseStatement())
-                while !isAtEnd() && !isStatementBoundary() {
-                    guard match(.colon) else { break }
-                    if isStatementBoundary() { break }
-                    elseBody.append(try parseStatement())
-                }
-            }
-            elseStatements = elseBody
+        let thenStatements = try parseIfBranch()
+        guard isElseClause() else {
+            return .ifStmt(condition, thenStatements, nil)
         }
-
-        return .ifStmt(condition, thenStatements, elseStatements)
+        advance()
+        return .ifStmt(condition, thenStatements, try parseIfBranch())
     }
 
-    private mutating func parseExpressionAfterElseIf() throws -> Expr {
-        let condition = try parseExpression()
-        try consumeKeyword(.then)
-        _ = try parseStatement()
-        return condition
+    private mutating func parseIfBranch() throws -> [Statement] {
+        if let target = tryOptionalJumpTarget() {
+            return [.goto(target)]
+        }
+        return try parseStatementList(stopAtElse: true)
     }
 
     private mutating func parseFor() throws -> Statement {
@@ -877,50 +827,44 @@ private struct LineParser {
 
     private mutating func parseDim() throws -> Statement {
         advance()
-        guard case .identifier(let rawName)? = peek()?.kind else {
-            throw QBError.syntax("Expected name in DIM")
-        }
-        advance()
-        let (name, suffixType) = splitTypeSuffix(rawName)
-        var bounds: [Expr] = []
-        if match(.lparen) {
-            repeat {
-                let first = try parseExpression()
-                if matchKeyword(.to) {
-                    let upper = try parseExpression()
-                    bounds.append(.function("__BOUNDS__", [first, upper]))
-                } else {
-                    bounds.append(first)
-                }
-            } while match(.comma)
-            try consume(.rparen, message: "Expected ')' after DIM bounds")
-        }
-        var qbType = suffixType
-        if matchKeyword(.as) {
-            qbType = try parseTypeName()
-            if bounds.isEmpty {
-                return .dimAs(name, qbType, [])
+        let isShared = matchKeyword(.shared)
+        var items: [DimItem] = []
+        repeat {
+            guard case .identifier(let rawName)? = peek()?.kind else {
+                throw QBError.syntax("Expected a variable name, got \(describe(peek()))")
             }
-            return .dimAs(name, qbType, bounds)
-        }
-        if bounds.isEmpty {
-            return .dimAs(name, qbType == .variant ? .variant : qbType, [])
-        }
-        return .dim(name, qbType, bounds)
+            advance()
+            var (name, type) = splitTypeSuffix(rawName)
+            var bounds: [(lower: Expr?, upper: Expr)] = []
+            if match(.lparen) {
+                repeat {
+                    let first = try parseExpression()
+                    if matchKeyword(.to) {
+                        bounds.append((first, try parseExpression()))
+                    } else {
+                        bounds.append((nil, first))
+                    }
+                } while match(.comma)
+                try consume(.rparen, message: "Expected ')' after DIM bounds")
+            }
+            if matchKeyword(.as) {
+                type = try parseTypeName()
+            }
+            items.append(DimItem(name: name, type: type, bounds: bounds))
+        } while match(.comma)
+        return .dim(items, shared: isShared)
     }
 
     private mutating func parseTypeName() throws -> QBType {
-        if matchKeyword(.integer) { return .integer }
-        if matchKeyword(.long) { return .long }
-        if matchKeyword(.single) { return .single }
-        if matchKeyword(.double) { return .double }
-        if matchKeyword(.string) { return .string }
-        if case .identifier(let raw)? = peek()?.kind {
-            advance()
-            let (name, _) = splitTypeSuffix(raw)
-            return .userType(name)
+        guard let token = peek(), let type = QBType(typeToken: token) else {
+            throw QBError.syntax("Expected type name after AS")
         }
-        throw QBError.syntax("Expected type name after AS")
+        advance()
+        // Fixed-length strings (STRING * 10) behave like ordinary strings here.
+        if type == .string, match(.asterisk) {
+            _ = try parseExpression()
+        }
+        return type
     }
 
     private mutating func parseMidAssign() throws -> Statement {
@@ -976,19 +920,12 @@ private struct LineParser {
         }
         try consumeKeyword(.as)
         // AS #1 or AS 1
-        if case .integer(let n)? = peek()?.kind {
+        switch peek()?.kind {
+        case .fileNumber(let n)?, .integer(let n)?:
             advance()
             return .open(path, mode, n)
-        }
-        if case .identifier(let raw)? = peek()?.kind, raw.hasPrefix("#"), let n = Int(raw.dropFirst()) {
-            advance()
-            return .open(path, mode, n)
-        }
-        // AS # with separate tokens - lexer may give identifier "#" then integer? Unlikely.
-        // Also handle keyword-less: sometimes # is not tokenized — try expression
-        let handleExpr = try parseExpression()
-        if case .integer(let n) = handleExpr {
-            return .open(path, mode, n)
+        default:
+            break
         }
         throw QBError.syntax("Expected file number after AS")
     }
@@ -1001,6 +938,11 @@ private struct LineParser {
             }
             advance()
             let (name, _) = splitTypeSuffix(raw)
+            // `SHARED A()` names a whole array
+            if match(.lparen) {
+                try consume(.rparen, message: "Expected ')' after array name")
+            }
+            if matchKeyword(.as) { _ = try parseTypeName() }
             names.append(name)
         } while match(.comma)
         return names
@@ -1048,10 +990,9 @@ private struct LineParser {
         if case .string(let prompt)? = peek()?.kind {
             advance()
             prompts.append(prompt)
-            try consume(.semicolon, message: "Expected ';' after INPUT prompt")
-        }
-        if match(.comma) {
-            return .input(prompts, try parseVariableList())
+            guard match(.semicolon) || match(.comma) else {
+                throw QBError.syntax("Expected ';' after INPUT prompt")
+            }
         }
         guard case .identifier = peek()?.kind else {
             throw QBError.syntax("Expected variable after INPUT")
@@ -1080,25 +1021,54 @@ private struct LineParser {
         return try parseExpression()
     }
 
-    mutating func takeColonIfPresent() -> Bool {
-        match(.colon)
+    mutating func skipElse() throws {
+        _ = takeLineNumber()
+        advance()
+        if peek()?.kind == .keyword(.if), tokens.last?.kind == .keyword(.then) {
+            throw QBError.syntax("Write ELSEIF as one word")
+        }
+    }
+
+    /// The tests after CASE: values, `a TO b` ranges and `IS >= n` comparisons.
+    mutating func parseCaseHeader() throws -> (tests: [CaseTest], isElse: Bool) {
+        _ = takeLineNumber()
+        try consumeKeyword(.case)
+        if matchKeyword(.else) { return ([], true) }
+        var tests: [CaseTest] = []
+        repeat {
+            if case .identifier(let raw)? = peek()?.kind, raw.uppercased() == "IS" {
+                advance()
+                tests.append(.compare(try parseComparisonOperator(), try parseExpression()))
+                continue
+            }
+            let first = try parseExpression()
+            tests.append(matchKeyword(.to) ? .range(first, try parseExpression()) : .value(first))
+        } while match(.comma)
+        return (tests, false)
+    }
+
+    private mutating func parseComparisonOperator() throws -> BinaryOp {
+        let operators: [(TokenKind, BinaryOp)] = [
+            (.equals, .eq), (.notEquals, .ne), (.lessEquals, .le),
+            (.greaterEquals, .ge), (.less, .lt), (.greater, .gt)
+        ]
+        for (token, op) in operators where match(token) { return op }
+        throw QBError.syntax("Expected comparison operator after CASE IS")
     }
 
     private mutating func parsePrintList() throws -> [PrintItem] {
-        if isAtEnd() || check(.colon) || isStatementBoundary() {
+        if isAtEnd() || check(.colon) || isElseClause() {
             return [.expression(.string(""))]
         }
 
         var items: [PrintItem] = []
-        while !isAtEnd() && !check(.colon) && !isStatementBoundary() {
+        while !isAtEnd() && !check(.colon) && !isElseClause() {
             if match(.semicolon) {
                 items.append(.separator(.semicolon))
-                if isAtEnd() || check(.colon) { break }
                 continue
             }
             if match(.comma) {
                 items.append(.separator(.comma))
-                if isAtEnd() || check(.colon) { break }
                 continue
             }
             if matchKeyword(.tab) {
@@ -1128,12 +1098,38 @@ private struct LineParser {
         return items
     }
 
+    /// DATA items are read from the raw text, because unquoted words are legal strings there.
     private mutating func parseDataList() throws -> [Expr] {
-        var values: [Expr] = []
-        repeat {
-            values.append(try parseExpression())
-        } while match(.comma)
-        return values
+        let start = pos > 0 ? tokens[pos - 1].column - 1 + "DATA".count : 0
+        pos = tokens.count
+        var items: [String] = [""]
+        var inQuotes = false
+        for character in source.dropFirst(start) {
+            if character == "\"" { inQuotes.toggle() }
+            if !inQuotes, character == "'" { break }
+            if !inQuotes, character == "," {
+                items.append("")
+            } else {
+                items[items.count - 1].append(character)
+            }
+        }
+        return try items.map { item in
+            let text = item.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("\"") {
+                return .string(text.trimmingCharacters(in: CharacterSet(charactersIn: "\"")))
+            }
+            let tokens = Lexer.lineTokens(text)
+            let digits = tokens.first?.kind == .minus || tokens.first?.kind == .plus ? Array(tokens.dropFirst()) : tokens
+            if digits.count == 1 {
+                switch digits[0].kind {
+                case .integer, .float:
+                    var parser = ExpressionParser(tokens: tokens)
+                    return try parser.parseExpression()
+                default: break
+                }
+            }
+            return .string(text)
+        }
     }
 
     private mutating func parseVariableList() throws -> [Expr] {
@@ -1150,25 +1146,73 @@ private struct LineParser {
         }
         advance()
         let (name, _) = splitTypeSuffix(rawName)
-        let args = try parseProcedureArguments()
+        let args = try parseProcedureArguments(isCall: true)
         return .callProcedure(name, args)
     }
 
-    private mutating func parseProcedureArguments() throws -> [Expr] {
+    /// `CALL Foo(a, b)` wraps its arguments in parentheses. `Foo (a), b` does not:
+    /// there the parentheses belong to the first argument.
+    private mutating func parseProcedureArguments(isCall: Bool) throws -> [Expr] {
         var args: [Expr] = []
-        if match(.lparen) {
+        if check(.lparen), isCall || parenthesesSpanStatement() {
+            advance()
             if !check(.rparen) {
                 repeat {
                     args.append(try parseExpression())
                 } while match(.comma)
             }
             try consume(.rparen, message: "Expected ')' after arguments")
-        } else if !isAtEnd() && !check(.colon) {
+        } else if !isAtEnd() && !check(.colon) && !isElseClause() {
             repeat {
                 args.append(try parseExpression())
             } while match(.comma)
         }
         return args
+    }
+
+    private func parenthesesSpanStatement() -> Bool {
+        var depth = 0
+        for index in pos..<tokens.count {
+            if tokens[index].kind == .lparen { depth += 1 }
+            if tokens[index].kind == .rparen { depth -= 1 }
+            guard depth == 0 else { continue }
+            guard let next = tokens[safe: index + 1]?.kind else { return true }
+            return next == .colon || next == .keyword(.else)
+        }
+        return false
+    }
+
+    /// Comma-separated arguments where any position may be left out: `SCREEN 7, , 1, 0`.
+    private mutating func parseOptionalArguments() throws -> [Expr?] {
+        var args: [Expr?] = []
+        guard !isAtEnd(), !check(.colon), !isElseClause() else { return args }
+        while true {
+            let isOmitted = check(.comma) || isAtEnd() || check(.colon) || isElseClause()
+            args.append(isOmitted ? nil : try parseExpression())
+            if !match(.comma) { return args }
+        }
+    }
+
+    private mutating func parsePoint(after statement: String) throws -> PointExpr {
+        let isStep = matchKeyword(.step)
+        try consume(.lparen, message: "Expected '(' after \(statement)")
+        let x = try parseExpression()
+        try consume(.comma, message: "Expected ',' between coordinates")
+        let y = try parseExpression()
+        try consume(.rparen, message: "Expected ')' after coordinates")
+        return PointExpr(x: x, y: y, isStep: isStep)
+    }
+
+    private mutating func parseSpriteName(after statement: String) throws -> String {
+        guard case .identifier(let rawName)? = peek()?.kind else {
+            throw QBError.syntax("Expected sprite name in \(statement)")
+        }
+        advance()
+        if match(.lparen) {
+            while !isAtEnd(), !check(.rparen) { advance() }
+            try consume(.rparen, message: "Expected ')' after array name")
+        }
+        return splitTypeSuffix(rawName).0
     }
 
     private mutating func parseAssignable() throws -> Expr {
@@ -1186,9 +1230,7 @@ private struct LineParser {
                 } while match(.comma)
             }
             try consume(.rparen, message: "Expected ')' after array index")
-            for index in indices {
-                expr = .function("INDEX", [expr, index])
-            }
+            expr = .arrayElement(name, qbType, indices)
         }
         while match(.dot) {
             guard case .identifier(let fieldRaw)? = peek()?.kind else {
@@ -1202,104 +1244,66 @@ private struct LineParser {
     }
 
     private mutating func parsePointStatement(preset: Bool) throws -> Statement {
-        try consume(.lparen, message: "Expected '(' after PSET/PRESET")
-        let x = try parseExpression()
-        try consume(.comma, message: "Expected ','")
-        let y = try parseExpression()
-        try consume(.rparen, message: "Expected ')' after coordinates")
+        let point = try parsePoint(after: preset ? "PRESET" : "PSET")
         var color: Expr?
         if match(.comma) {
             color = try parseExpression()
         }
-        return preset ? .preset(x, y, color) : .pset(x, y, color)
+        return preset ? .preset(point, color) : .pset(point, color)
     }
 
     private mutating func parseLineStatement() throws -> Statement {
-        var style: LineBoxStyle = .none
-        let parenStart = match(.lparen)
-        let x1 = try parseExpression()
-        try consume(.comma, message: "Expected ',' in LINE")
-        let y1 = try parseExpression()
-        if parenStart {
-            try consume(.rparen, message: "Expected ')' after LINE start point")
+        var from: PointExpr?
+        if !check(.minus) {
+            from = try parsePoint(after: "LINE")
         }
-        var x2: Expr?
-        var y2: Expr?
+        guard match(.minus) || matchKeyword(.to) else {
+            throw QBError.syntax("Expected '-' between the points of LINE")
+        }
+        let to = try parsePoint(after: "LINE")
         var color: Expr?
-        if match(.minus) || matchKeyword(.to) {
-            if match(.lparen) {
-                x2 = try parseExpression()
-                try consume(.comma, message: "Expected ','")
-                y2 = try parseExpression()
-                try consume(.rparen, message: "Expected ')'")
-            } else {
-                x2 = try parseExpression()
-                try consume(.comma, message: "Expected ','")
-                y2 = try parseExpression()
-            }
-        }
+        var style: LineBoxStyle = .none
         if match(.comma) {
-            if let token = peek(), case .identifier(let rawName) = token.kind {
-                let flag = rawName.uppercased()
-                if flag == "BF" {
-                    advance()
-                    style = .filled
-                } else if flag == "B" {
-                    advance()
-                    style = .box
-                } else {
-                    color = try parseExpression()
-                    if match(.comma),
-                       let next = peek(), case .identifier(let boxName) = next.kind {
-                        let boxFlag = boxName.uppercased()
-                        if boxFlag == "BF" {
-                            advance()
-                            style = .filled
-                        } else if boxFlag == "B" {
-                            advance()
-                            style = .box
-                        }
-                    }
-                }
+            // `LINE (..)-(..), B` without a color is accepted as a shorthand for `, , B`
+            if let box = takeBoxStyle() {
+                style = box
             } else {
-                color = try parseExpression()
-                if match(.comma),
-                   let next = peek(), case .identifier(let boxName) = next.kind {
-                    let boxFlag = boxName.uppercased()
-                    if boxFlag == "BF" {
-                        advance()
-                        style = .filled
-                    } else if boxFlag == "B" {
-                        advance()
-                        style = .box
+                if !check(.comma) { color = try parseExpression() }
+                if match(.comma) {
+                    guard let box = takeBoxStyle() else {
+                        throw QBError.syntax("Expected B or BF after the LINE color")
                     }
+                    style = box
                 }
             }
         }
-        return .line(x1, y1, x2, y2, color, style)
+        return .line(from, to, color, style)
+    }
+
+    private mutating func takeBoxStyle() -> LineBoxStyle? {
+        guard case .identifier(let raw)? = peek()?.kind else { return nil }
+        let next = tokens[safe: pos + 1]?.kind
+        guard next == nil || next == .colon || next == .keyword(.else) else { return nil }
+        switch raw.uppercased() {
+        case "B": advance(); return .box
+        case "BF": advance(); return .filled
+        default: return nil
+        }
     }
 
     private mutating func parseCircle() throws -> Statement {
-        try consume(.lparen, message: "Expected '(' after CIRCLE")
-        let x = try parseExpression()
-        try consume(.comma, message: "Expected ','")
-        let y = try parseExpression()
-        try consume(.rparen, message: "Expected ')' after coordinates")
+        let center = try parsePoint(after: "CIRCLE")
         try consume(.comma, message: "Expected ',' before radius")
         let radius = try parseExpression()
-        var color: Expr?
-        var start: Expr?
-        var end: Expr?
-        if match(.comma) {
-            color = try parseExpression()
-            if match(.comma) {
-                start = try parseExpression()
-                if match(.comma) {
-                    end = try parseExpression()
-                }
-            }
-        }
-        return .circle(x, y, radius, color, start, end)
+        let rest = match(.comma) ? try parseOptionalArguments() : []
+        return .circle(
+            center: center,
+            radius: radius,
+            color: rest[safe: 0] ?? nil,
+            start: rest[safe: 1] ?? nil,
+            end: rest[safe: 2] ?? nil,
+            aspect: rest[safe: 3] ?? nil
+        )
     }
 
     private mutating func parseJumpTarget() throws -> JumpTarget {
@@ -1322,7 +1326,7 @@ private struct LineParser {
         throw QBError.syntax("Expected line number or label, got \(token.kind)")
     }
 
-    private mutating func tryOptionalJumpTarget() throws -> JumpTarget? {
+    private mutating func tryOptionalJumpTarget() -> JumpTarget? {
         guard let token = peek() else { return nil }
         switch token.kind {
         case .lineNumber(let num):
@@ -1351,36 +1355,8 @@ private struct LineParser {
         return expr
     }
 
-    private mutating func consumeTypeSuffix(default defaultType: QBType) throws -> QBType {
-        guard let token = peek() else { return defaultType }
-        if case .identifier(let name) = token.kind, let _ = TypeSuffix(rawValue: name) {
-            advance()
-            switch name {
-            case "%": return .integer
-            case "&": return .long
-            case "!": return .single
-            case "#": return .double
-            case "$": return .string
-            default: return defaultType
-            }
-        }
-        return defaultType
-    }
-
     private mutating func consumeEquals() throws {
         try consume(.equals, message: "Expected '='")
-    }
-
-    private func remainingText() -> String {
-        guard pos < tokens.count else { return "" }
-        return tokens[pos...].compactMap { token -> String? in
-            switch token.kind {
-            case .identifier(let s): return s
-            case .integer(let n): return String(n)
-            case .string(let s): return s
-            default: return nil
-            }
-        }.joined(separator: " ")
     }
 
     private func peek() -> Token? {
@@ -1420,28 +1396,17 @@ private struct LineParser {
         peek()?.kind == kind
     }
 
+    private func check(anyIdentifier: Bool) -> Bool {
+        if case .identifier? = peek()?.kind { return anyIdentifier }
+        return false
+    }
+
     private func isAtEnd() -> Bool {
         pos >= tokens.count
     }
 
-    private func previous() -> Token? {
-        guard pos > 0 else { return nil }
-        return tokens[pos - 1]
-    }
-
     private func isElseClause() -> Bool {
-        guard let token = peek(), case .keyword(let kw) = token.kind else { return false }
-        return kw == .else || kw == .elseif
-    }
-
-    private mutating func consumeElseKeyword() {
-        if matchKeyword(.elseif) { return }
-        _ = matchKeyword(.else)
-    }
-
-    private func isStatementBoundary() -> Bool {
-        guard let token = peek(), case .keyword(let kw) = token.kind else { return false }
-        return [.next, .wend, .loop, .else, .elseif, .end, .return, .case].contains(kw)
+        peek()?.kind == .keyword(.else)
     }
 }
 
@@ -1473,7 +1438,8 @@ func splitTypeSuffix(_ rawName: String) -> (String, QBType) {
     case .long: type = .long
     case .single: type = .single
     case .double: type = .double
-    case .string: type = .string
+    // Text variables keep their `$`, so NAME$ and NAME stay separate variables.
+    case .string: return (base + "$", .string)
     }
     return (base, type)
 }

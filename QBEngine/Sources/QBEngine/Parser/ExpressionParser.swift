@@ -2,7 +2,7 @@ import Foundation
 
 public struct ExpressionParser {
     private var tokens: [Token]
-    var pos: Int = 0
+    private(set) var pos: Int = 0
     private let knownFunctions: Set<String>
 
     public init(tokens: [Token], knownFunctions: Set<String> = []) {
@@ -17,48 +17,36 @@ public struct ExpressionParser {
         try parseImp()
     }
 
+    // Precedence, loosest first: IMP, EQV, XOR, OR, AND, NOT, comparison, + -, MOD, \\, * /, unary -, ^
+
     private mutating func parseImp() throws -> Expr {
-        var left = try parseEqv()
-        while matchKeyword(.imp) {
-            let right = try parseEqv()
-            left = .binary(.imp, left, right)
-        }
-        return left
+        try parseLogical(.imp, .imp) { try $0.parseEqv() }
     }
 
     private mutating func parseEqv() throws -> Expr {
-        var left = try parseXor()
-        while matchKeyword(.xor) || matchKeyword(.eqv) {
-            let op: BinaryOp = previousKeyword() == .eqv ? .eqv : .xor
-            let right = try parseXor()
-            left = .binary(op, left, right)
-        }
-        return left
+        try parseLogical(.eqv, .eqv) { try $0.parseXor() }
     }
 
     private mutating func parseXor() throws -> Expr {
-        var left = try parseOr()
-        while matchKeyword(.xor) {
-            let right = try parseOr()
-            left = .binary(.xor, left, right)
-        }
-        return left
+        try parseLogical(.xor, .xor) { try $0.parseOr() }
     }
 
     private mutating func parseOr() throws -> Expr {
-        var left = try parseAnd()
-        while matchKeyword(.or) {
-            let right = try parseAnd()
-            left = .binary(.or, left, right)
-        }
-        return left
+        try parseLogical(.or, .or) { try $0.parseAnd() }
     }
 
     private mutating func parseAnd() throws -> Expr {
-        var left = try parseNot()
-        while matchKeyword(.and) {
-            let right = try parseNot()
-            left = .binary(.and, left, right)
+        try parseLogical(.and, .and) { try $0.parseNot() }
+    }
+
+    private mutating func parseLogical(
+        _ keyword: Keyword,
+        _ op: BinaryOp,
+        next: (inout ExpressionParser) throws -> Expr
+    ) throws -> Expr {
+        var left = try next(&self)
+        while matchKeyword(keyword) {
+            left = .binary(op, left, try next(&self))
         }
         return left
     }
@@ -72,65 +60,62 @@ public struct ExpressionParser {
 
     private mutating func parseComparison() throws -> Expr {
         var left = try parseAddSub()
-        while true {
-            if match(.equals) {
-                left = .binary(.eq, left, try parseAddSub())
-            } else if match(.notEquals) {
-                left = .binary(.ne, left, try parseAddSub())
-            } else if match(.less) {
-                left = .binary(.lt, left, try parseAddSub())
-            } else if match(.lessEquals) {
-                left = .binary(.le, left, try parseAddSub())
-            } else if match(.greater) {
-                left = .binary(.gt, left, try parseAddSub())
-            } else if match(.greaterEquals) {
-                left = .binary(.ge, left, try parseAddSub())
-            } else {
-                break
-            }
+        while let op = matchComparison() {
+            left = .binary(op, left, try parseAddSub())
         }
         return left
     }
 
+    private mutating func matchComparison() -> BinaryOp? {
+        if match(.equals) { return .eq }
+        if match(.notEquals) { return .ne }
+        if match(.less) { return .lt }
+        if match(.lessEquals) { return .le }
+        if match(.greater) { return .gt }
+        if match(.greaterEquals) { return .ge }
+        return nil
+    }
+
     private mutating func parseAddSub() throws -> Expr {
-        var left = try parseMulDiv()
+        var left = try parseMod()
         while true {
             if match(.plus) {
-                left = .binary(.add, left, try parseMulDiv())
+                left = .binary(.add, left, try parseMod())
             } else if match(.minus) {
-                left = .binary(.sub, left, try parseMulDiv())
+                left = .binary(.sub, left, try parseMod())
             } else {
-                break
+                return left
             }
+        }
+    }
+
+    private mutating func parseMod() throws -> Expr {
+        var left = try parseIntDiv()
+        while matchKeyword(.mod) {
+            left = .binary(.mod, left, try parseIntDiv())
+        }
+        return left
+    }
+
+    private mutating func parseIntDiv() throws -> Expr {
+        var left = try parseMulDiv()
+        while match(.backslash) {
+            left = .binary(.intDiv, left, try parseMulDiv())
         }
         return left
     }
 
     private mutating func parseMulDiv() throws -> Expr {
-        var left = try parsePower()
+        var left = try parseUnary()
         while true {
             if match(.asterisk) {
-                left = .binary(.mul, left, try parsePower())
+                left = .binary(.mul, left, try parseUnary())
             } else if match(.slash) {
-                left = .binary(.div, left, try parsePower())
-            } else if match(.backslash) {
-                left = .binary(.intDiv, left, try parsePower())
-            } else if matchKeyword(.mod) {
-                left = .binary(.mod, left, try parsePower())
+                left = .binary(.div, left, try parseUnary())
             } else {
-                break
+                return left
             }
         }
-        return left
-    }
-
-    private mutating func parsePower() throws -> Expr {
-        var left = try parseUnary()
-        if match(.caret) {
-            let right = try parsePower()
-            left = .binary(.pow, left, right)
-        }
-        return left
     }
 
     private mutating func parseUnary() throws -> Expr {
@@ -140,6 +125,21 @@ public struct ExpressionParser {
         if match(.minus) {
             return .unary(.neg, try parseUnary())
         }
+        return try parsePower()
+    }
+
+    private mutating func parsePower() throws -> Expr {
+        var left = try parsePrimary()
+        while match(.caret) {
+            left = .binary(.pow, left, try parseExponent())
+        }
+        return left
+    }
+
+    /// The right side of `^` may carry its own sign: `2 ^ -1`.
+    private mutating func parseExponent() throws -> Expr {
+        if match(.minus) { return .unary(.neg, try parseExponent()) }
+        if match(.plus) { return try parseExponent() }
         return try parsePrimary()
     }
 
@@ -164,18 +164,19 @@ public struct ExpressionParser {
             case .identifier(let rawName):
                 advance()
                 let (name, qbType) = splitTypeSuffix(rawName)
-                let upper = name.uppercased()
+                let isFunction = knownFunctions.contains(name) || Self.builtinFunctions.contains(name)
                 if match(.lparen) {
-                    if knownFunctions.contains(upper) || Self.builtinFunctions.contains(upper) || qbType == .variant {
-                        return try finishFieldAccess(.function(name, try parseArgumentList()))
-                    }
-                    return try finishFieldAccess(try parseArrayAccess(name: name, type: qbType))
+                    let args = try parseArgumentList()
+                    return try finishFieldAccess(
+                        isFunction ? .function(name, args) : .arrayElement(name, qbType, args)
+                    )
                 }
-                // Bare zero-arg builtins: INKEY$, TIMER, DATE$, TIME$, RND
-                if Self.zeroArgBuiltinNames.contains(upper) || Self.zeroArgBuiltinNames.contains(rawName.uppercased()) {
-                    return try finishFieldAccess(.function(rawName.uppercased().hasSuffix("$") ? rawName.uppercased() : upper, []))
+                if knownFunctions.contains(name) || Self.zeroArgBuiltinNames.contains(name) {
+                    return try finishFieldAccess(.function(name, []))
                 }
                 return try finishFieldAccess(.variable(name, qbType))
+            case .error(let message):
+                throw QBError.syntax("\(message) at \(currentPosition())")
             case .keyword(let keyword):
                 advance()
                 if match(.lparen) {
@@ -191,22 +192,7 @@ public struct ExpressionParser {
             }
         }
 
-        throw QBError.syntax("Unexpected token in expression at \(currentPosition())")
-    }
-
-    private mutating func parseArrayAccess(name: String, type: QBType) throws -> Expr {
-        var indices: [Expr] = []
-        if !check(.rparen) {
-            repeat {
-                indices.append(try parseExpression())
-            } while match(.comma)
-        }
-        try consume(.rparen, message: "Expected ')' after array index")
-        var expr: Expr = .variable(name, type)
-        for index in indices {
-            expr = .function("INDEX", [expr, index])
-        }
-        return expr
+        throw QBError.syntax("Expected a value at \(currentPosition())")
     }
 
     private mutating func parseArgumentList() throws -> [Expr] {
@@ -285,22 +271,6 @@ public struct ExpressionParser {
         throw QBError.syntax("Expected comparison operator after CASE IS")
     }
 
-    private func splitTypeSuffix(_ rawName: String) -> (String, QBType) {
-        guard let last = rawName.last, let suffix = TypeSuffix(rawValue: String(last)) else {
-            return (rawName.uppercased(), .variant)
-        }
-        let base = String(rawName.dropLast()).uppercased()
-        let type: QBType
-        switch suffix {
-        case .integer: type = .integer
-        case .long: type = .long
-        case .single: type = .single
-        case .double: type = .double
-        case .string: type = .string
-        }
-        return (base, type)
-    }
-
     private func peek() -> Token? {
         guard pos < tokens.count else { return nil }
         return tokens[pos]
@@ -308,18 +278,6 @@ public struct ExpressionParser {
 
     private mutating func advance() {
         if pos < tokens.count { pos += 1 }
-    }
-
-    private mutating func match(_ kind: (Token) -> Bool) -> Bool {
-        guard let token = peek(), kind(token) else { return false }
-        advance()
-        return true
-    }
-
-    private mutating func match(_ expected: (TokenKind) -> Bool) -> Bool {
-        guard let token = peek(), expected(token.kind) else { return false }
-        advance()
-        return true
     }
 
     private mutating func match(_ kind: TokenKind) -> Bool {
@@ -343,9 +301,6 @@ public struct ExpressionParser {
     private func check(_ kind: TokenKind) -> Bool {
         peek()?.kind == kind
     }
-
-    private var lastKeyword: Keyword?
-    private func previousKeyword() -> Keyword { lastKeyword ?? .and }
 
     private func currentPosition() -> String {
         if let token = peek() {

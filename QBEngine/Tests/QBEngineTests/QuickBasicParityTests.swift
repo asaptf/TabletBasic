@@ -245,7 +245,7 @@ final class QuickBasicParityTests: XCTestCase {
         DRAW "C3U10R10D10L10"
         LINE (100, 100)-(104, 104), 7, BF
         GET (100, 100)-(104, 104), SPR
-        PUT (150, 150), SPR
+        PUT (150, 150), SPR, PSET
         PRINT "GFXOK"
         """)
         XCTAssertNil(interpreter.lastError, interpreter.lastError ?? "")
