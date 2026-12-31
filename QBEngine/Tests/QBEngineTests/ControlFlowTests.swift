@@ -261,6 +261,12 @@ final class ControlFlowTests: XCTestCase {
         XCTAssertEqual(output.buffer, "Age: 16 years\n-5 C\n 7!\n")
     }
 
+    func testCurlyQuotesFromTheKeyboardWork() async {
+        await assertOutput("PRINT \u{201C}Hello: it\u{2019}s\u{201D}; 5 \u{2019} note", ["Hello: it\u{2019}s 5"])
+        await assertOutput("PRINT \"a \u{201C}b\u{201D}\"", ["a \u{201C}b\u{201D}"])
+        await assertOutput("INPUT \u{201C}Age\u{201D}; A: PRINT A", ["Age? 16", "16"], inputs: ["16"])
+    }
+
     func testStepLimitStopsEndlessLoops() async {
         await assertError("DO\nLOOP", contains: "did not finish")
         await assertError("F\nSUB F\nF\nEND SUB", contains: "keeps calling itself")
