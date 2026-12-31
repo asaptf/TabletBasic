@@ -142,21 +142,23 @@ enum ExerciseChecker {
         return nil
     }
 
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || "$%_".contains(character)
+    }
+
     private static func codeWords(in line: Substring) -> [String] {
         var words: [String] = []
-        var word = ""
-        var isQuoted = false
-        for character in line {
-            if character == "\"" { isQuoted.toggle() }
-            if character == "'" && !isQuoted { break }
-            if !isQuoted, character.isLetter || character.isNumber || "$%_".contains(character) {
-                word.append(character)
-            } else if !word.isEmpty {
-                words.append(word.uppercased())
-                word = ""
+        var index = line.startIndex
+        while index < line.endIndex, !Lexer.startsComment(line[index]) {
+            var next = line.index(after: index)
+            if Lexer.startsString(line[index]) {
+                next = Lexer.endOfString(in: line, from: index)
+            } else if isWordCharacter(line[index]) {
+                next = line[index...].firstIndex { !isWordCharacter($0) } ?? line.endIndex
+                words.append(line[index..<next].uppercased())
             }
+            index = next
         }
-        if !word.isEmpty { words.append(word.uppercased()) }
         if let comment = words.firstIndex(of: "REM") { words.removeSubrange(comment...) }
         return words
     }
