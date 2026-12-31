@@ -488,9 +488,14 @@ public final class Executor: @unchecked Sendable {
 
     // MARK: - Other statements
 
+    /// A bare SLEEP is waiting, so a device without a keyboard has to offer keys.
+    public private(set) var isWaitingForKey = false
+
     private func executeSleep(_ duration: Expr?) async throws {
         guard let duration else {
             // SLEEP alone waits for a key.
+            isWaitingForKey = true
+            defer { isWaitingForKey = false }
             while isSleepEnabled, environment.pollKey().isEmpty {
                 if shouldStop { throw QBError.programStopped }
                 try await Task.sleep(nanoseconds: 20_000_000)
@@ -543,6 +548,7 @@ public final class Executor: @unchecked Sendable {
     /// Runs a SUB or FUNCTION and returns the function's value.
     private func call(_ procedure: CompiledProcedure, args: [Expr]) async throws -> QBValue {
         let definition = procedure.definition
+        let callerLine = currentSourceLine
         guard definition.params.count == args.count else {
             throw QBError.runtime(
                 "\(definition.name) needs \(definition.params.count) argument(s), got \(args.count)"
@@ -573,6 +579,8 @@ public final class Executor: @unchecked Sendable {
         } catch QBError.exitSub where definition.kind == .sub {
         } catch QBError.exitFunction where definition.kind == .function {
         }
+        // An error in the rest of the statement belongs to the caller's line.
+        currentSourceLine = callerLine
         return callee.returnValue ?? defaultValue(for: definition.returnType)
     }
 
@@ -714,7 +722,7 @@ public final class Executor: @unchecked Sendable {
         let hasDecimal = mask.contains(".")
         if !hasDecimal {
             let width = mask.filter { $0 == "#" || $0 == "*" }.count
-            let text = String(Int(value.rounded()))
+            let text = String(format: "%.0f", value.rounded())
             if width <= 0 { return text }
             if text.count >= width { return text }
             return String(repeating: " ", count: width - text.count) + text
@@ -776,6 +784,7 @@ public final class Executor: @unchecked Sendable {
             }
             try environment.setVariable(name, value: value, type: type)
         case .fieldAccess(let base, let field):
+            let base = try await withFixedSubscripts(base)
             // Rebuild the record from the inside out, so A(3).POS.X works at any depth.
             let record = try environment.updating(try await evaluate(base), field: field, to: value)
             try await assign(base, value: record)
@@ -783,6 +792,18 @@ public final class Executor: @unchecked Sendable {
             try environment.setArray(name, indices: try await evaluateIndices(indices), value: value, type: type)
         default:
             throw QBError.runtime("Only a variable can stand left of =")
+        }
+    }
+
+    /// Subscripts may call functions, so they are worked out once before a record is read and stored.
+    private func withFixedSubscripts(_ target: Expr) async throws -> Expr {
+        switch target {
+        case .fieldAccess(let base, let field):
+            return .fieldAccess(try await withFixedSubscripts(base), field)
+        case .arrayElement(let name, let type, let indices):
+            return .arrayElement(name, type, try await evaluateIndices(indices).map { .integer($0) })
+        default:
+            return target
         }
     }
 
@@ -817,6 +838,11 @@ public final class Executor: @unchecked Sendable {
             return try Self.apply(op, try await evaluate(lhs), try await evaluate(rhs))
         case .function(let name, let args):
             return try await evaluateFunction(name, args: args)
+        case .functionName(let name):
+            if let current = frame.procedure, current.kind == .function, current.name == name {
+                return frame.returnValue ?? defaultValue(for: current.returnType)
+            }
+            return try await evaluateFunction(name, args: [])
         }
     }
 
@@ -858,7 +884,10 @@ public final class Executor: @unchecked Sendable {
             // Both round their operands to whole numbers first.
             let divisor = right.asInt
             guard divisor != 0 else { throw QBError.runtime("Division by zero") }
-            return .integer(op == .mod ? left.asInt % divisor : left.asInt / divisor)
+            if op == .mod { return .integer(left.asInt.remainderReportingOverflow(dividingBy: divisor).partialValue) }
+            let (quotient, overflow) = left.asInt.dividedReportingOverflow(by: divisor)
+            guard !overflow else { throw QBError.runtime("Overflow: the number is too large") }
+            return .integer(quotient)
         default: result = 0
         }
         guard result.isFinite else { throw QBError.runtime("Overflow: the number is too large") }
@@ -911,10 +940,6 @@ public final class Executor: @unchecked Sendable {
     private func evaluateFunction(_ name: String, args: [Expr]) async throws -> QBValue {
         let upper = name
         if let procedure = procedures[upper], procedure.definition.kind == .function {
-            // Inside a function, its bare name reads the value assigned so far.
-            if args.isEmpty, !procedure.definition.params.isEmpty, frame.procedure?.name == upper {
-                return frame.returnValue ?? defaultValue(for: procedure.definition.returnType)
-            }
             return try await call(procedure, args: args)
         }
 
@@ -962,19 +987,17 @@ public final class Executor: @unchecked Sendable {
             if evaluated.isEmpty {
                 return .single(environment.nextRandom())
             }
-            let n = Double(evaluated[0].asInt)
+            let n = evaluated[0].asDouble
             if n == 0 {
                 return .single(environment.lastRandom)
             }
             if n < 0 {
-                environment.seedRandom(Int(n))
+                environment.seedRandom(evaluated[0].asInt)
                 return .single(environment.nextRandom())
             }
-            let bound = evaluated[0].asInt
-            if bound > 0 {
-                return .integer(Int(environment.nextRandom() * Double(bound)) + 1)
-            }
-            return .single(environment.nextRandom())
+            // RND(1) is the usual fraction; RND(6) is an extension that rolls 1 to 6.
+            guard n > 1 else { return .single(environment.nextRandom()) }
+            return .integer(Int(environment.nextRandom() * Double(evaluated[0].asInt)) + 1)
         case "EXP":
             let result = exp(evaluated[0].asDouble)
             guard result.isFinite else { throw QBError.runtime("Overflow: the number is too large") }

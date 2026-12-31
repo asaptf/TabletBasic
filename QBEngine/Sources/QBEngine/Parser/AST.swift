@@ -19,6 +19,8 @@ public indirect enum Expr: Sendable {
     case unary(UnaryOp, Expr)
     case binary(BinaryOp, Expr, Expr)
     case function(String, [Expr])
+    /// A user's function named without parentheses: a call, or inside that function its value so far.
+    case functionName(String)
     case arrayElement(String, QBType, [Expr])
 }
 
@@ -55,8 +57,10 @@ public struct CaseClause: Sendable {
     public let tests: [CaseTest]
     public let isElse: Bool
     public let statements: [Statement]
+    public let sourceLine: Int
 
-    public init(tests: [CaseTest] = [], isElse: Bool = false, statements: [Statement]) {
+    public init(tests: [CaseTest] = [], isElse: Bool = false, statements: [Statement], sourceLine: Int) {
+        self.sourceLine = sourceLine
         self.tests = tests
         self.isElse = isElse
         self.statements = statements

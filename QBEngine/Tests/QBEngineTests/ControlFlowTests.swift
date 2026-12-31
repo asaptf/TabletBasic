@@ -22,8 +22,8 @@ func runBasic(
     return (lines, interpreter.lastError, interpreter)
 }
 
-final class ControlFlowTests: XCTestCase {
-    private func assertOutput(
+extension XCTestCase {
+    func assertOutput(
         _ source: String, _ expected: [String], inputs: [String] = [],
         file: StaticString = #filePath, line: UInt = #line
     ) async {
@@ -32,7 +32,7 @@ final class ControlFlowTests: XCTestCase {
         XCTAssertEqual(result.lines, expected, file: file, line: line)
     }
 
-    private func assertError(
+    func assertError(
         _ source: String, contains text: String, atLine expectedLine: Int? = nil,
         file: StaticString = #filePath, line: UInt = #line
     ) async {
@@ -42,7 +42,9 @@ final class ControlFlowTests: XCTestCase {
             XCTAssertEqual(result.interpreter.lastErrorLine, expectedLine, file: file, line: line)
         }
     }
+}
 
+final class ControlFlowTests: XCTestCase {
     func testPrintStartingWithNumberIsNotAFile() async {
         await assertOutput("PRINT 2 + 2\nPRINT 42\n? 7", ["4", "42", "7"])
     }

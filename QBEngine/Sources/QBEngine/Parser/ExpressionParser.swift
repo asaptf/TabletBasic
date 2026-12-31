@@ -171,7 +171,10 @@ public struct ExpressionParser {
                         isFunction ? .function(name, args) : .arrayElement(name, qbType, args)
                     )
                 }
-                if knownFunctions.contains(name) || Self.zeroArgBuiltinNames.contains(name) {
+                if knownFunctions.contains(name) {
+                    return try finishFieldAccess(.functionName(name))
+                }
+                if Self.zeroArgBuiltinNames.contains(name) {
                     return try finishFieldAccess(.function(name, []))
                 }
                 return try finishFieldAccess(.variable(name, qbType))
@@ -220,7 +223,7 @@ public struct ExpressionParser {
         "LEFT", "LEFT$", "LEN", "LOG", "LTRIM", "LTRIM$", "MID", "MID$", "OCT", "OCT$", "RIGHT", "RIGHT$",
         "RND", "RTRIM", "RTRIM$", "SGN", "SIN", "SQR", "SPACE", "SPACE$", "STR", "STR$", "STRING", "STRING$",
         "TAN", "TIMER", "DATE", "DATE$", "TIME", "TIME$", "UCASE", "UCASE$", "VAL",
-        "LBOUND", "UBOUND", "POINT"
+        "LBOUND", "UBOUND", "POINT", "EOF"
     ]
 
     private mutating func finishFieldAccess(_ expr: Expr) throws -> Expr {

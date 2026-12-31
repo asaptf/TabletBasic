@@ -48,12 +48,12 @@ public struct Lexer: Sendable {
             return Token(kind: .newline, line: startLine, column: startColumn)
         }
 
-        if ch == "'" || ch == "\u{2018}" || ch == "\u{2019}" {
+        if Self.startsComment(ch) {
             skipComment()
             return nextToken()
         }
 
-        if ch == "\"" || Self.curlyQuotes.contains(ch) {
+        if Self.startsString(ch) {
             return readString(startLine: startLine, startColumn: startColumn)
         }
 
@@ -317,6 +317,31 @@ public struct Lexer: Sendable {
 
 extension Lexer {
     /// Tokens of a single source line, without the trailing newline / EOF markers.
+    public static func startsString(_ character: Character) -> Bool {
+        character == "\"" || curlyQuotes.contains(character)
+    }
+
+    public static func startsComment(_ character: Character) -> Bool {
+        character == "'" || character == "\u{2018}" || character == "\u{2019}"
+    }
+
+    /// The place just after the string literal at `start`, for code that reads raw lines.
+    public static func endOfString<Text: StringProtocol>(in text: Text, from start: Text.Index) -> Text.Index {
+        let isCurly = curlyQuotes.contains(text[start])
+        var index = text.index(after: start)
+        while index < text.endIndex {
+            let next = text.index(after: index)
+            if isCurly, curlyQuotes.contains(text[index]) { return next }
+            if text[index] == "\"" {
+                guard next < text.endIndex, text[next] == "\"" else { return next }
+                index = text.index(after: next)
+            } else {
+                index = next
+            }
+        }
+        return index
+    }
+
     static func lineTokens(_ source: String, sourceLine: Int = 1) -> [Token] {
         var lexer = Lexer(source: source, startLine: sourceLine)
         return lexer.tokenize().filter { $0.kind != .newline && $0.kind != .eof }
